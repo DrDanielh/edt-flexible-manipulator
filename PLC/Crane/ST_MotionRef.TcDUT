@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="ST_MotionRef" Id="{b2300c3c-609e-4435-8e14-5643625814c2}">
+    <Declaration><![CDATA[// Output of FB_MotionReference.
+TYPE ST_MotionRef :
+STRUCT
+	fPosition : LREAL;      // piston position reference [m]
+	fVelocity : LREAL;      // piston velocity reference [m/s]
+	bReleased : BOOL;       // the wait after the start of this run is over: the controller may give a command
+	bInitialising : BOOL;   // released, and the piston is being brought to the start of the motion or standing there before it begins
+	fTime     : LREAL;      // time since the start of this run (since the green button was pressed) [s]; 0 when no run is active
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

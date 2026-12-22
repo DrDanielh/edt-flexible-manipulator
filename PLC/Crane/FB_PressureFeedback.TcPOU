@@ -1,0 +1,57 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_PressureFeedback" Id="{39f8a9a2-b3db-497d-a658-4748b8e8a014}" SpecialFunc="None">
+    <Declaration><![CDATA[// Benchmark controller, active damping by pressure feedback, 1 ms: the load
+// pressure through a first-order high-pass filter,
+//     uD = (kf*s / (tau*s + 1)) * pL / kq,   pL = pA - alpha*pB
+// (Actuators 2025, eq. 3). The pressures are taken relative to their values at
+// the start of the run, so the filter starts from zero. As in that project,
+// the output is zero in the first fDelay seconds of a run.
+// Hand-written from the generated block of the Actuators 2025 project.
+FUNCTION_BLOCK FB_PressureFeedback
+VAR_INPUT
+	bRun  : BOOL;                       // FALSE: filter and output are zero
+	fTime : LREAL;                      // time since the start of the run [s]
+	fPA   : LREAL;                      // piston-side pressure [Pa]
+	fPB   : LREAL;                      // rod-side pressure [Pa]
+	// settings (defaults: the benchmark controller on the crane, 1 ms)
+	fGain  : LREAL := 4.239E-11*5.7143E+6;   // kf/kq of the discrete filter [rpm per Pa]
+	fPole  : LREAL := 0.999;            // filter pole: time constant 1 s at 1 ms
+	fDelay : LREAL := 2.0;              // the output is zero until this time after the start [s]
+	fLimit : LREAL := 3600.0;           // limit of the output [rpm]
+END_VAR
+VAR_OUTPUT
+	fSpeed : LREAL;                     // to be subtracted from the speed command [rpm]
+END_VAR
+VAR
+	bStarted   : BOOL;
+	fPA0, fPB0 : LREAL;                 // pressures at the start of the run [Pa]
+	fState, fW : LREAL;
+	fAreaRatio : LREAL := 0.7101;       // alpha, rod-side to piston-side area
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[IF NOT bRun THEN
+	bStarted := FALSE;
+	fState := 0.0;
+	fSpeed := 0.0;
+	RETURN;
+END_IF
+IF NOT bStarted THEN
+	fPA0 := fPA;
+	fPB0 := fPB;
+	bStarted := TRUE;
+END_IF
+
+// high-pass filter in direct form: w(k) = pL(k) + pole*w(k-1), y(k) = gain*(w(k) - w(k-1))
+fW := ((fPA - fPA0) - fAreaRatio*(fPB - fPB0)) + fPole*fState;
+IF fTime > fDelay THEN
+	fSpeed := LIMIT(-fLimit, fGain*(fW - fState), fLimit);
+ELSE
+	fSpeed := 0.0;
+END_IF
+fState := fW;
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

@@ -1,0 +1,207 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_MotionReference" Id="{74131928-e96a-4456-aa21-444bb9f5abcf}" SpecialFunc="None">
+    <Declaration><![CDATA[// Piston position and velocity reference of an automatic run:
+// wait - initialisation - move out - hold - move back, each move with a
+// trapezoidal velocity.
+//
+// Initialisation: a run may start anywhere. After the wait the reference goes
+// from the measured piston position to the start of the motion at fInitVelocity
+// and stands there for fInitTime. stRef.bInitialising is TRUE in this phase.
+// stMotion is the motion alone (for the simulation-only twin).
+//
+// An interrupted run is paused: after the next start the reference waits for
+// fWaitTime and continues. stRef.bReleased tells the controller that the wait is
+// over. After bRestart (mode Off) the motion starts from the beginning, and the
+// settings are taken over only then.
+FUNCTION_BLOCK FB_MotionReference
+VAR_INPUT
+	bRun       : BOOL;                  // the run is active (Auto, green button held, no stop)
+	bRestart   : BOOL;                  // TRUE: the motion starts from the beginning
+	stSettings : ST_TrapezoidSettings;
+	fPiston    : LREAL;                 // measured piston position [m]: where the initialisation starts
+END_VAR
+VAR_OUTPUT
+	stRef    : ST_MotionRef;            // the reference for the controller: initialisation, then the motion
+	stMotion : ST_MotionRef;            // the motion alone, standing at its start until it begins
+	bDone    : BOOL;                    // the motion is finished
+	bAtStart : BOOL;                    // the motion has not begun: settings and control case may be changed
+	bError   : BOOL;                    // the settings give no motion (ramps longer than the move, or zero velocity): the run is not released
+END_VAR
+VAR
+	fTs          : LREAL := 1.0E-3;
+	fMinStroke   : LREAL := 0.0;        // the reference is kept inside this range [m]
+	fMaxStroke   : LREAL := 0.45;
+	fMaxVelocity : LREAL := 0.12;       // [m/s]
+	fMinWaitTime : LREAL := 3.0;        // smallest wait after the start of a run [s]
+	fRate        : LREAL := 1.0;        // speed of the motion clock, 0 to 1: below 1 while a continued motion speeds up again
+	stActive    : ST_TrapezoidSettings; // the settings of the motion under way
+	fMotionTime : LREAL;                // time inside the motion; stands still while the run is interrupted [s]
+	fX0, fX1, fV, fTr, fTc, fTm, fTau, fS, fSdot : LREAL;
+	// initialisation
+	fMaxInitVelocity : LREAL := 0.01;   // [m/s]: slow, about a third of the joystick's speed in Manual
+	fMinInitVelocity : LREAL := 0.001;  // [m/s]
+	fMinInitRamp     : LREAL := 2.0;    // the move of the initialisation speeds up and slows down over at least this time [s]
+	fInitTolerance   : LREAL := 1.0E-9; // a shorter distance to the start is not driven (it only keeps 0/0 away) [m]
+	fInitClock    : LREAL;              // time inside the initialisation [s]
+	fXi, fDi, fVi, fTri, fTci, fTmi, fSign : LREAL;    // its move: from fXi over the distance fDi at fVi, ramps of fTri
+	bInitDone     : BOOL;               // the initialisation of this motion is finished
+	bReleasedPrev : BOOL;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[// ---- two clocks: since the start of this run, and inside the motion ----------------
+IF bRestart OR (bDone AND NOT bRun) THEN
+	fMotionTime := 0.0;
+END_IF
+IF (fMotionTime <= 0.0) AND NOT bRun THEN
+	stActive := stSettings;
+	stActive.fWaitTime := MAX(stSettings.fWaitTime, fMinWaitTime);
+	bInitDone := FALSE;                 // a motion at its start is initialised after every start of a run
+END_IF
+IF bRun THEN
+	stRef.fTime := stRef.fTime + fTs;
+ELSE
+	stRef.fTime := 0.0;
+END_IF
+// released: the wait is over and the settings give a motion (bError of the last cycle)
+stRef.bReleased := bRun AND (stRef.fTime >= stActive.fWaitTime) AND NOT bError;
+// the cycle of the release: the initialisation starts where the piston is
+IF stRef.bReleased AND NOT bReleasedPrev AND NOT bInitDone THEN
+	fXi := fPiston;
+	fInitClock := 0.0;
+END_IF
+bReleasedPrev := stRef.bReleased;
+stRef.bInitialising := stRef.bReleased AND NOT bInitDone;
+
+IF bRun AND (stRef.fTime > stActive.fWaitTime) AND NOT bError AND bInitDone THEN
+	fRate := MIN(fRate + fTs/MAX(stActive.fRampTime, fTs), 1.0);
+	fMotionTime := fMotionTime + fTs*fRate;
+ELSIF fMotionTime <= 0.0 THEN
+	fRate := 1.0;                       // a motion from its start has its own ramp
+ELSE
+	fRate := 0.0;                       // a continued motion speeds up again
+END_IF
+bAtStart := fMotionTime <= 0.0;
+
+// ---- the move: fX0 -> fX1 at fV with ramps of fTr; fTc at constant velocity --------
+fX0 := LIMIT(fMinStroke, stActive.fStart, fMaxStroke);
+fX1 := LIMIT(fMinStroke, stActive.fEnd, fMaxStroke);
+fV  := LIMIT(0.0, stActive.fVelocity, fMaxVelocity);
+fTr := MAX(stActive.fRampTime, fTs);
+bError := (fV <= 0.0) OR (fX1 <= fX0);
+IF NOT bError THEN
+	fTc := (fX1 - fX0)/fV - fTr;
+	bError := fTc < 0.0;
+END_IF
+fTm := 2.0*fTr + fTc;                   // duration of one move
+
+stMotion.fTime := stRef.fTime;
+stMotion.bReleased := stRef.bReleased;
+IF bError THEN
+	stRef.bInitialising := FALSE;
+	stRef.fPosition := fX0;
+	stRef.fVelocity := 0.0;
+	stMotion := stRef;
+	bDone := TRUE;
+	RETURN;
+END_IF
+stMotion.bInitialising := stRef.bInitialising;
+
+// ---- the motion: time inside the move out, or inside the move back -----------------
+fTau := fMotionTime;
+IF fTau > fTm + stActive.fHoldTime THEN
+	fTau := fTau - fTm - stActive.fHoldTime;            // moving back
+	Trapezoid(fT := fTau, fVm := fV, fTa := fTr, fTk := fTc, fDistance => fS, fSpeed => fSdot);
+	stMotion.fPosition := fX1 - fS;
+	stMotion.fVelocity := -fSdot*fRate;
+ELSE
+	Trapezoid(fT := fTau, fVm := fV, fTa := fTr, fTk := fTc, fDistance => fS, fSpeed => fSdot);   // not begun, moving out or holding
+	stMotion.fPosition := fX0 + fS;
+	stMotion.fVelocity := fSdot*fRate;
+END_IF
+bDone := fMotionTime >= 2.0*fTm + stActive.fHoldTime;
+
+// while the motion clock stands, the reference stands
+IF NOT bRun OR (stRef.fTime <= stActive.fWaitTime) OR NOT bInitDone THEN
+	stMotion.fVelocity := 0.0;
+END_IF
+
+// ---- the reference for the controller ------------------------------------------------
+IF stRef.bInitialising THEN
+	// from where the piston was at the release to the start of the motion, then standing there
+	fInitClock := fInitClock + fTs;
+	fDi := fX0 - fXi;
+	IF ABS(fDi) < fInitTolerance THEN
+		fTmi := 0.0;
+		fS := 0.0;
+		fSdot := 0.0;
+	ELSE
+		// its own ramp time: a fast motion with a short ramp must not make the initialisation abrupt
+		fTri := MAX(fTr, fMinInitRamp);
+		// a short distance is driven more slowly, so that the two ramps fit into it
+		fVi := MIN(LIMIT(fMinInitVelocity, stActive.fInitVelocity, fMaxInitVelocity), ABS(fDi)/fTri);
+		fTci := MAX(ABS(fDi)/fVi - fTri, 0.0);
+		fTmi := 2.0*fTri + fTci;
+		Trapezoid(fT := fInitClock, fVm := fVi, fTa := fTri, fTk := fTci, fDistance => fS, fSpeed => fSdot);
+	END_IF
+	fSign := 1.0;
+	IF fDi < 0.0 THEN
+		fSign := -1.0;
+	END_IF
+	stRef.fPosition := fXi + fSign*fS;
+	stRef.fVelocity := fSign*fSdot;
+	bInitDone := fInitClock >= fTmi + MAX(stActive.fInitTime, 0.0);
+ELSIF bAtStart AND NOT bInitDone THEN
+	// no run, or the wait before the initialisation: the reference is where the piston is
+	stRef.fPosition := fPiston;
+	stRef.fVelocity := 0.0;
+ELSE
+	stRef.fPosition := stMotion.fPosition;
+	stRef.fVelocity := stMotion.fVelocity;
+END_IF
+]]></ST>
+    </Implementation>
+    <Method Name="Trapezoid" Id="{28b69c8a-223a-4154-b8b5-e3804c3b16f3}">
+      <Declaration><![CDATA[// One move with a trapezoidal velocity: distance and speed at the time fT
+// after its start. Before the start both are zero; after the end the distance
+// stays at its final value, fVm*(fTa + fTk).
+METHOD PRIVATE Trapezoid
+VAR_INPUT
+	fT  : LREAL;                        // time since the start of the move [s]
+	fVm : LREAL;                        // velocity of the move [m/s]
+	fTa : LREAL;                        // time of speeding up, and of slowing down [s]
+	fTk : LREAL;                        // time at constant velocity [s]
+END_VAR
+VAR_OUTPUT
+	fDistance : LREAL;                  // [m]
+	fSpeed    : LREAL;                  // [m/s]
+END_VAR
+VAR
+	fA, fTd : LREAL;
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[fA := fVm/fTa;
+IF fT <= 0.0 THEN
+	fSpeed := 0.0;
+	fDistance := 0.0;
+ELSIF fT < fTa THEN                     // speeding up
+	fSpeed := fA*fT;
+	fDistance := 0.5*fA*fT*fT;
+ELSIF fT < fTa + fTk THEN               // constant velocity
+	fSpeed := fVm;
+	fDistance := 0.5*fVm*fTa + fVm*(fT - fTa);
+ELSIF fT < 2.0*fTa + fTk THEN           // slowing down
+	fTd := fT - fTa - fTk;
+	fSpeed := fVm - fA*fTd;
+	fDistance := 0.5*fVm*fTa + fVm*fTk + fVm*fTd - 0.5*fA*fTd*fTd;
+ELSE
+	fSpeed := 0.0;
+	fDistance := fVm*(fTa + fTk);
+END_IF
+]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

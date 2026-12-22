@@ -1,0 +1,24 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_VelocityFeedforward" Id="{ed5f1024-2174-4d7d-b418-6e3fab9247a2}" SpecialFunc="None">
+    <Declaration><![CDATA[// Benchmark controller, velocity feedforward: the pump speed that gives the
+// reference velocity of the piston if there were no leakage and no compression,
+//     uFF = A / kq * v
+// (Actuators 2025, eq. 1). Hand-written from the generated block of that project.
+FUNCTION_BLOCK FB_VelocityFeedforward
+VAR_INPUT
+	fVelocity : LREAL;                  // piston velocity reference [m/s]
+	// settings (defaults: the benchmark controller on the crane)
+	fArea     : LREAL := 0.0033;        // piston area [m^2]
+	fFlowGain : LREAL := 1.75E-7;       // flow per pump speed, kq [m^3/s per rpm]
+END_VAR
+VAR_OUTPUT
+	fSpeed : LREAL;                     // [rpm]
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[fSpeed := fVelocity*fArea/fFlowGain;
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

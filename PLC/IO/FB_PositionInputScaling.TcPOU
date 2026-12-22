@@ -1,0 +1,43 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.10">
+  <POU Name="FB_PositionInputScaling" Id="{aaf7dedb-496d-4e47-af87-ac12aff46c11}" SpecialFunc="None">
+    <Declaration><![CDATA[// Position sensor of the cylinder: raw value to the stroke.
+// The raw value is scaled linearly (the reading) and then corrected, because the
+// sensor is not linear over the stroke: the reading is up to 22.8 mm low (at
+// 325 mm). The correction was measured once with the laser tracker. Its scale
+// was then set from the rod travel measured with a rule (fStrokeScale).
+FUNCTION_BLOCK FB_PositionInputScaling
+VAR_INPUT
+	nRawInput : INT;
+END_VAR
+VAR_OUTPUT
+	fOutput  : LREAL;                   // true stroke of the cylinder [m]
+	fReading : LREAL;                   // linear scaling of the raw value, not corrected [m]
+END_VAR
+VAR
+	fRawInput : LREAL;
+	fNormalizedInput: LREAL;
+	fMaxInputValue 			: LREAL := 16099.0;
+	fMinInputValue			: LREAL := 125.0;
+	fMaxOutputValue  		: LREAL := 0.5;
+	fMinOutputValue  		: LREAL := 0.0;
+	// true stroke = reading + q*(k1 + q*(k2 + q*(k3 + q*k4))), q = reading/0.5 m [m]
+	aCorrection : ARRAY[1..4] OF LREAL := [5.994582095E-04, 1.835068426E-01, -2.418639044E-01, 6.310407616E-02];
+	fQ : LREAL;
+	fStrokeScale : LREAL := 0.984;      // scale of the corrected stroke against the rod travel measured with a rule
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[fRawInput := INT_TO_LREAL(nRawInput);
+
+fNormalizedInput := (fRawInput - fMinInputValue) / (fMaxInputValue - fMinInputValue);
+
+fReading := LIMIT(fMinOutputValue, fMinOutputValue + fNormalizedInput*(fMaxOutputValue - fMinOutputValue), fMaxOutputValue);
+
+// correction of the non-linearity (zero at a reading of zero), then the scale
+fQ := (fReading - fMinOutputValue)/(fMaxOutputValue - fMinOutputValue);
+fOutput := fStrokeScale*(fReading + fQ*(aCorrection[1] + fQ*(aCorrection[2] + fQ*(aCorrection[3] + fQ*aCorrection[4]))));
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

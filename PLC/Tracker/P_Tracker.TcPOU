@@ -1,0 +1,27 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="P_Tracker" Id="{f3f6a43d-74ce-4140-9233-6d1eda0a6405}" SpecialFunc="None">
+    <Declaration><![CDATA[// Laser tracker (Leica AT960): reads its real-time output and gives the position
+// of the reflector ball for recording and for the page.
+//
+// GROUND TRUTH ONLY. This program writes no output of the crane, and
+// P_GreenCrane does not read anything of it: the tracker is never an input to
+// the twin or the controller. It is called from MAIN after the crane program.
+PROGRAM P_Tracker
+VAR
+	fbTracker  : FB_LaserTracker;
+	stTracker  : ST_TrackerMeasurement;     // position of the ball in the frame of the tracker
+	bIoValid   : BOOL;                      // the box is operational and the data of this cycle are valid
+	nIoStateOp : UINT := 8;                 // EtherCAT state "operational"
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[bIoValid := (G_Tracker.nIoState = nIoStateOp) AND NOT G_Tracker.bIoWcState;
+
+fbTracker(fAngleHz := G_Tracker.fAngleHz, fAngleVt := G_Tracker.fAngleVt, fDistance := G_Tracker.fDistance,
+          nTimeStamp := G_Tracker.nTimeStamp, nCycleTime := F_GetCurDcTaskTime64(), bIoValid := bIoValid);
+stTracker := fbTracker.stMeas;
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

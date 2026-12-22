@@ -1,0 +1,33 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="FB_TemperatureInputScalingPt100" Id="{1d1356cb-72c3-49c4-80d0-cd0421ea14be}" SpecialFunc="None">
+    <Declaration><![CDATA[FUNCTION_BLOCK FB_TemperatureInputScalingPt100
+VAR_INPUT
+	nRawInput : UINT;
+END_VAR
+VAR_OUTPUT
+	fOutput : LREAL;
+END_VAR
+VAR
+	fRawInput : LREAL;
+	fNormalizedInput: LREAL;
+	fMinInputValue			: LREAL := 0.0;
+	fMaxInputValue			: LREAL := 30000.0;
+	fMaxOutputValue 		: LREAL := 100.0;
+	fMinOutputValue  		: LREAL := 0.0;			
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[fRawInput := UINT_TO_LREAL(nRawInput);
+
+fNormalizedInput := (fRawInput - fMinInputValue) / (fMaxInputValue - fMinInputValue);
+
+fOutput := LIMIT(fMinOutputValue, fMinOutputValue + fNormalizedInput*(fMaxOutputValue - fMinOutputValue), fMaxOutputValue);]]></ST>
+    </Implementation>
+    <LineIds Name="FB_TemperatureInputScalingPt100">
+      <LineId Id="9" Count="0" />
+      <LineId Id="25" Count="2" />
+      <LineId Id="22" Count="0" />
+    </LineIds>
+  </POU>
+</TcPlcObject>

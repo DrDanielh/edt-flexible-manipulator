@@ -1,0 +1,32 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <GVL Name="G_Tracker" Id="{c887fda9-2b67-483a-a37a-3a10c2d37aa3}">
+    <Declaration><![CDATA[{attribute 'qualified_only'}
+VAR_GLOBAL
+	// Leica AT960 laser tracker: its real-time output on EtherCAT (box
+	// "Leica-RT-Output", cyclic measurements).
+	//
+	// GROUND TRUTH ONLY. The tracker measures the reflector on the boom to judge the
+	// twin and the controllers. Nothing in P_GreenCrane may read these variables:
+	// only P_Tracker does.
+	//
+	// To be linked in the I/O tree: nStatus, fAngleHz, fAngleVt, fDistance,
+	// nTimeStamp, fQuaternion0..3, bIoWcState (WcState) and nIoState (InfoData,
+	// State). The box needs a sync unit of its own, so that the other terminals keep
+	// valid data while the tracker is switched off.
+	nStatus     AT %I* : UDINT;     // status word of the tracker (the meaning of its bits is not known)
+	fAngleHz    AT %I* : LREAL;     // horizontal angle [rad, not yet confirmed]
+	fAngleVt    AT %I* : LREAL;     // vertical angle, from the zenith [rad, not yet confirmed]
+	fDistance   AT %I* : LREAL;     // distance to the reflector [unit not yet confirmed]; 0 with no reflector locked
+	nTimeStamp  AT %I* : ULINT;     // time of the measurement [ns]; probably distributed-clock time, not yet confirmed
+	// Orientation of a 6D target. With the reflector ball there is none: the
+	// tracker then sends 0/0/0/1. Recorded only; no block uses it.
+	fQuaternion0 AT %I* : LREAL;
+	fQuaternion1 AT %I* : LREAL;
+	fQuaternion2 AT %I* : LREAL;
+	fQuaternion3 AT %I* : LREAL;
+	bIoWcState  AT %I* : BOOL;
+	nIoState    AT %I* : UINT;
+END_VAR]]></Declaration>
+  </GVL>
+</TcPlcObject>

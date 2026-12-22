@@ -1,0 +1,467 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_BoomPayloadEstimator" Id="{5b0d6f2e-3a41-4c7e-9d15-7a2f0c1e8a05}" SpecialFunc="None">
+    <Declaration><![CDATA[// Boom and payload estimator of the twin: extended Kalman filter on the boom
+// model, driven by the measured cylinder pressures and corrected by the piston
+// position. Call once per 1 ms.
+//
+// States: aX[1..3] segment angles [rad], aX[4..6] their rates [rad/s],
+// aX[7] force disturbance [N], aX[8] payload [kg], aX[9] scale on the friction
+// law [-] (optional).
+// Rule of motion: while the piston moves the payload is corrected and the force
+// disturbance decays. At rest the force disturbance is corrected and the payload
+// is frozen, because the friction at standstill is not known.
+//
+// Options:
+//   bEstimatePayload = FALSE  the payload is a given parameter (aX0[8])
+//   bHoldPayload              payload and its variance are not changed in this call
+//   bFreeForce                no pressure measurement: the cylinder force is
+//                             estimated as a random walk in aX[7]
+//   bLearnFriction            aX[9] is learned while the piston moves; switched
+//                             off it keeps its value, bResetFriction sets it back
+//   fMuF > 0                  friction as a share of the cylinder force:
+//                             tanh(a*v)*fMuF*|fPA*Ap - fPB*Ar| + fFvShare*v
+//   bMotionFromMeasurement    "moving" from the travel of the measured piston over
+//                             nMotionWindow calls instead of the estimated speed
+// fMuF, fFvShare and bMotionFromMeasurement are taken over only in a call with
+// bHoldPayload or at the first call, never in a motion.
+FUNCTION_BLOCK FB_BoomPayloadEstimator
+VAR_INPUT
+	fPA        : LREAL;                 // measured piston-side pressure [Pa]
+	fPB        : LREAL;                 // measured rod-side pressure [Pa]
+	fPistonMeas : LREAL;                // measured piston position [m]
+	bNewSample : BOOL;                  // TRUE when fPistonMeas is new and valid this cycle
+	bReset     : BOOL;                  // TRUE: load aX0 and aP0Diag
+	aX0        : ARRAY[1..8] OF LREAL;  // initial state (the friction scale starts from fFrictionScale0)
+	bKeepPayload : BOOL;                // with bReset: the payload estimate and its variance are kept (the measurement jumped, the payload did not)
+	bEstimatePayload : BOOL := TRUE;    // FALSE: the payload is a given parameter, held at aX0[8] and not estimated
+	bHoldPayload : BOOL;                // TRUE: payload and its variance are not changed in this call
+	bFreeForce : BOOL;                  // TRUE: no pressure measurement; fPA and fPB are nominal constants and aX[7] is the cylinder force they do not give
+	bLearnFriction : BOOL;              // TRUE: aX[9], the scale on the friction law, is learned while the piston moves. FALSE: it keeps its value
+	fFrictionScale0 : LREAL;            // friction scale at the first start, after a fault and after bResetFriction [-]
+	bResetFriction : BOOL;              // TRUE: the friction scale goes back to fFrictionScale0 in this call
+END_VAR
+VAR_IN_OUT
+	stParam    : ST_CraneParam;
+END_VAR
+VAR_OUTPUT
+	aX         : ARRAY[1..9] OF LREAL;  // state estimate
+	aPDiag     : ARRAY[1..9] OF LREAL;  // diagonal of the covariance
+	fPistonEst : LREAL;                 // [m]
+	fPistonVelEst : LREAL;              // [m/s]
+	fTipX      : LREAL;                 // tip position in the pivot frame [m]
+	fTipY      : LREAL;
+	fInnov     : LREAL;                 // piston innovation of the predicted state [m]
+	fFrictionScale : LREAL;             // aX[9]: friction = (1 + fFrictionScale) x law of the model [-]
+	fPistonVelMeas : LREAL;             // travel of the measured piston over the last nMotionWindow calls, as a speed [m/s]
+	bMoving    : BOOL;
+	bFault     : BOOL;                  // a state was not finite or not plausible; the filter was reset
+	bValid     : BOOL;                  // FALSE if bFault, or if no position sample arrived for nMaxAge calls
+END_VAR
+VAR
+	bInit   : BOOL;
+	nSampleAge : INT;                   // calls since the last position sample
+	nMaxAge : INT := 20;                // without a position sample the estimate drifts within a second
+	aLimit  : ARRAY[1..9] OF LREAL := [1.6, 1.6, 1.6, 10.0, 10.0, 10.0, 1.0E5, 1.0E4, 2.0];   // plausibility limits of the states
+	bLearnM : BOOL;
+	bLearnFrictionPrev : BOOL;
+	aP      : ARRAY[1..9, 1..9] OF LREAL;
+	aA      : ARRAY[1..9, 1..9] OF LREAL;
+	aM      : ARRAY[1..9, 1..9] OF LREAL;
+	aF      : ARRAY[1..9, 1..9] OF LREAL;
+	aTmp      : ARRAY[1..9, 1..9] OF LREAL;
+	aXp     : ARRAY[1..9] OF LREAL;
+	aX7     : ARRAY[1..7] OF LREAL;
+	aDxP    : ARRAY[1..9] OF LREAL;
+	aDxM    : ARRAY[1..9] OF LREAL;
+	aPH     : ARRAY[1..9] OF LREAL;
+	aK      : ARRAY[1..9] OF LREAL;
+	stP     : ST_CraneParam;
+	fbModel : FB_BoomModel;
+	i, j, k, n : INT;
+	aNz     : ARRAY[1..9] OF INT;       // per row of I + A*dt: how many entries are not zero
+	aCol    : ARRAY[1..9, 1..9] OF INT; // and their columns
+	fH, fS, fSum, fD, fDecay : LREAL;
+	fKeepM, fKeepPM : LREAL;
+	fKeepKF, fKeepPKF : LREAL;
+	// settings (starting values, not tuned further)
+	fDt     : LREAL := 50.0E-6;
+	nSub    : INT := 20;
+	aSx     : ARRAY[1..9] OF LREAL := [1.0E-1, 1.0E-1, 1.0E-1, 1.0, 1.0, 1.0, 1.0E3, 1.0E2, 1.0E3];
+	aQDiag  : ARRAY[1..6] OF LREAL := [1.0E-14, 1.0E-14, 1.0E-14, 1.0E-8, 1.0E-8, 1.0E-8];
+	fQF     : LREAL := 1.0;             // force disturbance, at rest [N^2 per call]
+	fQM     : LREAL := 4.0E-4;          // payload, moving [kg^2 per call]
+	fQKF    : LREAL := 4.0E-10;         // friction scale, moving [per call]: c.qKF = 2e-5, squared
+	aP0Diag : ARRAY[1..9] OF LREAL := [1.0E-2, 1.0E-2, 1.0E-2, 1.0E-2, 1.0E-2, 1.0E-2, 2.5E5, 2.25E4, 9.0E-2];   // the friction scale starts with a standard deviation of 0.3
+	fR      : LREAL := 1.0E-8;          // piston position noise variance [m^2]
+	fVAdapt : LREAL := 0.005;           // piston speed above which the payload adapts [m/s]
+	fTauF   : LREAL := 0.3;             // decay time of the force disturbance while moving [s]
+	fMCoarse : LREAL := 20.0;           // payload also adapts at rest while its std is above this [kg]
+	fSStick : LREAL := 1000.0;          // stiction prior: std of the force disturbance at rest [N]
+	fAStick : LREAL := 0.01;            // rate at which its variance returns to the prior, per call
+	fQFree  : LREAL := 1.0E4;           // bFreeForce: random walk of the cylinder force [N^2 per call]
+	fKFMin  : LREAL := -0.8;            // range of the friction scale (the measured friction reaches -0.51)
+	fKFMax  : LREAL := 1.0;
+	fKFGate : LREAL := 5.0E-4;          // no correction of the friction scale while the innovation is above this [m] (five standard deviations of fR)
+	fMuF    : LREAL := 0.0;             // > 0.0: friction as this share of the cylinder force (0.0255 fitted on recordings). 0.0: the law of the model
+	fFvShare : LREAL := 565.0;          // viscous part that goes with fMuF [Ns/m]
+	bMotionFromMeasurement : BOOL := FALSE;   // TRUE: "moving" from the measured piston (fPistonVelMeas). FALSE: from the estimated speed
+	nMotionWindow : INT := 100;         // calls over which the travel of the measured piston is taken (1 to 200; read at a reset)
+	nWin    : INT := 100;
+	fMuFUsed : LREAL;                   // the three settings as taken over (see above)
+	fFvShareUsed : LREAL := 565.0;
+	bMotionMeasUsed : BOOL;
+	nHist   : INT := 1;
+	aPistonHist : ARRAY[1..200] OF LREAL;
+	fPistonOld : LREAL;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[// ---- settings of the friction law and of the rule of motion: never changed in a motion --
+IF bHoldPayload OR NOT bInit THEN
+	fMuFUsed := LIMIT(0.0, fMuF, 0.1);
+	fFvShareUsed := LIMIT(0.0, fFvShare, 1.0E4);
+	bMotionMeasUsed := bMotionFromMeasurement;
+END_IF
+
+// ---- initialisation and reset ------------------------------------------------
+IF bReset OR NOT bInit THEN
+	// a restart after a jump of the measurement keeps what is known about the payload
+	fKeepM := aX[8];
+	fKeepPM := aP[8, 8];
+	fKeepKF := aX[9];
+	fKeepPKF := aP[9, 9];
+	FOR i := 1 TO 9 DO
+		FOR j := 1 TO 9 DO
+			aP[i, j] := 0.0;
+		END_FOR
+		aP[i, i] := aP0Diag[i];
+	END_FOR
+	FOR i := 1 TO 8 DO
+		aX[i] := aX0[i];
+	END_FOR
+	aX[9] := LIMIT(fKFMin, fFrictionScale0, fKFMax);
+	IF bKeepPayload AND bInit AND NOT bFault THEN
+		aX[8] := fKeepM;
+		aP[8, 8] := fKeepPM;
+	END_IF
+	IF bInit AND NOT bFault THEN
+		// the friction scale is a property of the machine: every restart but the first keeps what was learned
+		aX[9] := fKeepKF;
+		aP[9, 9] := fKeepPKF;
+	END_IF
+	// history of the measured piston: filled with the present value, so that a restart shows no travel
+	nWin := LIMIT(1, nMotionWindow, 200);
+	nHist := 1;
+	FOR i := 1 TO 200 DO
+		aPistonHist[i] := fPistonMeas;
+	END_FOR
+	bInit := TRUE;
+	bFault := FALSE;
+END_IF
+IF NOT bEstimatePayload THEN
+	// the payload is a given parameter: held at aX0[8], no uncertainty
+	aX[8] := aX0[8];
+	FOR i := 1 TO 9 DO
+		aP[8, i] := 0.0;
+		aP[i, 8] := 0.0;
+	END_FOR
+END_IF
+IF bResetFriction THEN
+	// asked for by hand: back to the start value
+	aX[9] := LIMIT(fKFMin, fFrictionScale0, fKFMax);
+	FOR i := 1 TO 9 DO
+		aP[9, i] := 0.0;
+		aP[i, 9] := 0.0;
+	END_FOR
+	IF bLearnFriction THEN
+		aP[9, 9] := aP0Diag[9];
+	END_IF
+END_IF
+IF NOT bLearnFriction THEN
+	// the friction scale is not learned: it keeps its value, without uncertainty
+	FOR i := 1 TO 9 DO
+		aP[9, i] := 0.0;
+		aP[i, 9] := 0.0;
+	END_FOR
+ELSIF NOT bLearnFrictionPrev THEN
+	// learning was switched on: it starts from the prior variance
+	aP[9, 9] := aP0Diag[9];
+END_IF
+bLearnFrictionPrev := bLearnFriction;
+stP := stParam;
+IF (fMuFUsed > 0.0) AND NOT bFreeForce THEN
+	// friction as a share of the measured cylinder force: the Coulomb part of the model's law follows the force
+	stP.fFC := fMuFUsed*ABS(fPA*stParam.fAp - fPB*stParam.fAr);
+	stP.fFS := 0.0;
+	stP.fFv := fFvShareUsed;
+END_IF
+
+// ---- travel of the measured piston over the last nWin calls, as a speed -----------
+fPistonOld := aPistonHist[nHist];
+aPistonHist[nHist] := fPistonMeas;
+nHist := nHist + 1;
+IF nHist > nWin THEN
+	nHist := 1;
+END_IF
+fPistonVelMeas := (fPistonMeas - fPistonOld)/(nWin*fDt*nSub);
+
+// ---- state of motion ---------------------------------------------------------
+FOR i := 1 TO 7 DO
+	aX7[i] := aX[i];
+END_FOR
+stP.fMBallast := aX[8];
+stP.fKFric := aX[9];
+fbModel(aX := aX7, fPA := fPA, fPB := fPB, stParam := stP);
+IF bMotionMeasUsed THEN
+	bMoving := ABS(fPistonVelMeas) > fVAdapt;
+ELSE
+	bMoving := ABS(fbModel.fPistonVel) > fVAdapt;
+END_IF
+bLearnM := bEstimatePayload AND NOT bHoldPayload AND (bMoving OR (aP[8, 8] > fMCoarse*fMCoarse));
+
+// ---- Jacobian A = df/dx by central differences -------------------------------
+FOR j := 1 TO 9 DO
+	fH := 1.0E-6*aSx[j];
+	aXp := aX;
+	aXp[j] := aXp[j] + fH;
+	FOR i := 1 TO 7 DO
+		aX7[i] := aXp[i];
+	END_FOR
+	stP.fMBallast := aXp[8];
+	stP.fKFric := aXp[9];
+	fbModel(aX := aX7, fPA := fPA, fPB := fPB, stParam := stP);
+	FOR i := 1 TO 7 DO
+		aDxP[i] := fbModel.aDx[i];
+	END_FOR
+	aDxP[8] := 0.0;
+	aDxP[9] := 0.0;
+	aXp := aX;
+	aXp[j] := aXp[j] - fH;
+	FOR i := 1 TO 7 DO
+		aX7[i] := aXp[i];
+	END_FOR
+	stP.fMBallast := aXp[8];
+	stP.fKFric := aXp[9];
+	fbModel(aX := aX7, fPA := fPA, fPB := fPB, stParam := stP);
+	FOR i := 1 TO 7 DO
+		aDxM[i] := fbModel.aDx[i];
+	END_FOR
+	aDxM[8] := 0.0;
+	aDxM[9] := 0.0;
+	FOR i := 1 TO 9 DO
+		aA[i, j] := (aDxP[i] - aDxM[i])/(2.0*fH);
+	END_FOR
+END_FOR
+
+// ---- state prediction: nSub steps of fDt ---------------------------------------
+FOR n := 1 TO nSub DO
+	FOR i := 1 TO 7 DO
+		aX7[i] := aX[i];
+	END_FOR
+	stP.fMBallast := aX[8];
+	stP.fKFric := aX[9];
+	fbModel(aX := aX7, fPA := fPA, fPB := fPB, stParam := stP);
+	FOR i := 1 TO 3 DO
+		aX[i] := aX[i] + fbModel.aDx[i]*fDt + 0.5*fbModel.aDx[i + 3]*fDt*fDt;
+	END_FOR
+	FOR i := 4 TO 7 DO
+		aX[i] := aX[i] + fbModel.aDx[i]*fDt;
+	END_FOR
+END_FOR
+
+// ---- covariance prediction: F = (I + A*dt)^nSub, P = F*P*F' + Q ----------------
+FOR i := 1 TO 9 DO
+	FOR j := 1 TO 9 DO
+		aM[i, j] := aA[i, j]*fDt;
+		aF[i, j] := 0.0;
+	END_FOR
+	aM[i, i] := aM[i, i] + 1.0;
+	aF[i, i] := 1.0;
+END_FOR
+// entries of I + A*dt that are exactly zero add nothing to a product and are left out: per row,
+// the columns that are not zero (with finite values the result is the same, bit for bit)
+FOR i := 1 TO 9 DO
+	aNz[i] := 0;
+	FOR k := 1 TO 9 DO
+		IF aM[i, k] <> 0.0 THEN
+			aNz[i] := aNz[i] + 1;
+			aCol[i, aNz[i]] := k;
+		END_IF
+	END_FOR
+END_FOR
+FOR n := 1 TO nSub DO
+	FOR i := 1 TO 9 DO
+		FOR j := 1 TO 9 DO
+			fSum := 0.0;
+			FOR k := 1 TO aNz[i] DO
+				fSum := fSum + aM[i, aCol[i, k]]*aF[aCol[i, k], j];
+			END_FOR
+			aTmp[i, j] := fSum;
+		END_FOR
+	END_FOR
+	aF := aTmp;
+END_FOR
+FOR i := 1 TO 9 DO
+	FOR j := 1 TO 9 DO
+		fSum := 0.0;
+		FOR k := 1 TO 9 DO
+			fSum := fSum + aF[i, k]*aP[k, j];
+		END_FOR
+		aTmp[i, j] := fSum;
+	END_FOR
+END_FOR
+FOR i := 1 TO 9 DO
+	FOR j := 1 TO 9 DO
+		fSum := 0.0;
+		FOR k := 1 TO 9 DO
+			fSum := fSum + aTmp[i, k]*aF[j, k];
+		END_FOR
+		aP[i, j] := fSum;
+	END_FOR
+END_FOR
+FOR i := 1 TO 6 DO
+	aP[i, i] := aP[i, i] + aQDiag[i];
+END_FOR
+IF bFreeForce THEN
+	// no pressure measurement: the force is a random walk, in motion and at rest, and does not decay
+	aP[7, 7] := aP[7, 7] + fQFree;
+ELSIF bMoving THEN
+	IF bEstimatePayload AND NOT bHoldPayload THEN
+		aP[8, 8] := aP[8, 8] + fQM;
+	END_IF
+	IF bLearnFriction AND NOT bHoldPayload THEN
+		// not while the payload is held: the drop when the valves open is a motion, but not one of the friction law
+		aP[9, 9] := aP[9, 9] + fQKF;
+	END_IF
+	// the force disturbance fades while the friction law applies
+	fDecay := 1.0 - fDt*nSub/fTauF;
+	aX[7] := fDecay*aX[7];
+	FOR j := 1 TO 9 DO
+		aP[7, j] := fDecay*aP[7, j];
+	END_FOR
+	FOR i := 1 TO 9 DO
+		aP[i, 7] := fDecay*aP[i, 7];
+	END_FOR
+ELSE
+	// at rest the variance of the force disturbance returns towards the stiction prior
+	IF fSStick*fSStick > aP[7, 7] THEN
+		aP[7, 7] := aP[7, 7] + fQF + fAStick*(fSStick*fSStick - aP[7, 7]);
+	ELSE
+		aP[7, 7] := aP[7, 7] + fQF;
+	END_IF
+END_IF
+
+// ---- measurement update with the piston position (Joseph form) -----------------
+FOR i := 1 TO 7 DO
+	aX7[i] := aX[i];
+END_FOR
+stP.fMBallast := aX[8];
+stP.fKFric := aX[9];
+fbModel(aX := aX7, fPA := fPA, fPB := fPB, stParam := stP);
+fInnov := fPistonMeas - fbModel.fPiston;
+IF bNewSample THEN
+	fD := fbModel.fDxDphi;
+	FOR i := 1 TO 9 DO
+		aPH[i] := aP[i, 1]*fD;
+	END_FOR
+	fS := fD*aPH[1] + fR;
+	FOR i := 1 TO 9 DO
+		aK[i] := aPH[i]/fS;
+	END_FOR
+	IF bMoving AND NOT bFreeForce THEN
+		aK[7] := 0.0;
+	END_IF
+	IF NOT bLearnM THEN
+		aK[8] := 0.0;
+	END_IF
+	IF (NOT bLearnFriction) OR (NOT bMoving) OR bFreeForce OR bHoldPayload OR (ABS(fInnov) > fKFGate) THEN
+		// the friction scale is learned in motion only, not while the payload is held
+		// and not while the innovation is above fKFGate
+		aK[9] := 0.0;
+	END_IF
+	FOR i := 1 TO 9 DO
+		aX[i] := aX[i] + aK[i]*fInnov;
+	END_FOR
+	// T = (I - K*H)*P, with H = [fD, 0, ..., 0]
+	FOR i := 1 TO 9 DO
+		FOR j := 1 TO 9 DO
+			aTmp[i, j] := aP[i, j] - aK[i]*fD*aP[1, j];
+		END_FOR
+	END_FOR
+	// P = T*(I - K*H)' + K*R*K'
+	FOR i := 1 TO 9 DO
+		FOR j := 1 TO 9 DO
+			aP[i, j] := aTmp[i, j] - aTmp[i, 1]*fD*aK[j] + aK[i]*fR*aK[j];
+		END_FOR
+	END_FOR
+END_IF
+FOR i := 1 TO 9 DO
+	FOR j := i + 1 TO 9 DO
+		fSum := 0.5*(aP[i, j] + aP[j, i]);
+		aP[i, j] := fSum;
+		aP[j, i] := fSum;
+	END_FOR
+END_FOR
+IF aX[8] < 0.0 THEN
+	aX[8] := 0.0;
+END_IF
+IF aX[8] > 600.0 THEN
+	aX[8] := 600.0;
+END_IF
+IF bLearnFriction THEN
+	IF aX[9] < fKFMin THEN
+		aX[9] := fKFMin;
+	END_IF
+	IF aX[9] > fKFMax THEN
+		aX[9] := fKFMax;
+	END_IF
+END_IF
+
+// ---- guard: states finite and plausible, position samples arriving --------------
+IF bNewSample THEN
+	nSampleAge := 0;
+ELSE
+	IF nSampleAge < 30000 THEN
+		nSampleAge := nSampleAge + 1;
+	END_IF
+END_IF
+FOR i := 1 TO 9 DO
+	IF (aX[i] <> aX[i]) OR (ABS(aX[i]) > aLimit[i]) THEN
+		bFault := TRUE;
+	END_IF
+END_FOR
+IF bFault THEN
+	// reload the initial state and covariance; bFault stays TRUE until bReset
+	FOR i := 1 TO 9 DO
+		FOR j := 1 TO 9 DO
+			aP[i, j] := 0.0;
+		END_FOR
+		aP[i, i] := aP0Diag[i];
+	END_FOR
+	FOR i := 1 TO 8 DO
+		aX[i] := aX0[i];
+	END_FOR
+	aX[9] := LIMIT(fKFMin, fFrictionScale0, fKFMax);
+END_IF
+
+// ---- outputs ------------------------------------------------------------------
+FOR i := 1 TO 7 DO
+	aX7[i] := aX[i];
+END_FOR
+stP.fMBallast := aX[8];
+stP.fKFric := aX[9];
+fbModel(aX := aX7, fPA := fPA, fPB := fPB, stParam := stP);
+fPistonEst := fbModel.fPiston;
+fPistonVelEst := fbModel.fPistonVel;
+fTipX := fbModel.fTipX;
+fTipY := fbModel.fTipY;
+fFrictionScale := aX[9];
+FOR i := 1 TO 9 DO
+	aPDiag[i] := aP[i, i];
+END_FOR
+bValid := (NOT bFault) AND (nSampleAge <= nMaxAge);
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

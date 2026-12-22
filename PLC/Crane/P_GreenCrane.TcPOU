@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="P_GreenCrane" Id="{2ec67b5e-0f2a-45e2-bd31-38d6937021d9}" SpecialFunc="None">
+    <Declaration><![CDATA[// The crane program. One cycle:
+//   mode logic -> read the crane -> reference -> twins -> controller -> write the crane
+PROGRAM P_GreenCrane
+VAR
+	// ---- settings ----
+	eCase             : E_ControlCase := E_ControlCase.A;   // these three are taken over when the motion is at its start
+	bPositionFeedback : BOOL := TRUE;                       // FALSE: open-loop version of the case
+	bTwinDamping      : BOOL;                               // TRUE: damping from the twin instead of the pressure feedback
+	bTwinFeedforward  : BOOL;                               // TRUE: the feedforward from the twin's model (FB_TwinFeedforward) is used in the motion;
+	                                                        // taken over with the case
+	bVirtualCrane     : BOOL;                               // the plant model is the crane; taken over in mode Off
+	bTwinPumpPressures : BOOL;                              // TRUE: the twin takes its pressures from the sensors at the pump ports (p004, p005)
+	                                                        // instead of those at the cylinder; taken over in mode Off
+	fManualGain       : LREAL := 563.5;                     // joystick (-1 .. 1) to speed [rpm], as in the earlier program
+	nIoStateOp        : UINT := 8;                          // EtherCAT state "operational"
+
+	// ---- the blocks ----
+	fbMode           : FB_ModeLogic;
+	fbRealCrane      : FB_RealCrane;
+	fbVirtualCrane   : FB_VirtualCrane;
+	iCrane           : I_Crane;
+	fbReference      : FB_MotionReference;
+	fbTwin           : FB_EmbeddedDigitalTwin;
+	fbSimFeedforward : FB_SimFeedforward;
+	fbTwinFf         : FB_TwinFeedforward;
+	fbController     : FB_CraneController;
+
+	// ---- signals ----
+	eCaseActive    : E_ControlCase := E_ControlCase.A;      // the settings in use
+	bPositionFeedbackActive : BOOL := TRUE;
+	bTwinDampingActive      : BOOL;
+	bTwinFeedforwardActive  : BOOL;
+	bVirtualActive : BOOL;
+	bIoValid       : BOOL;              // the inputs of the control box are valid, or the virtual crane is active
+	stMeas         : ST_CraneMeasurement;
+	stMeasTwin     : ST_CraneMeasurement;       // what the twin gets: as stMeas, with the pressures of the sensors at the cylinder or at the pump
+	bTwinPumpActive : BOOL;             // the twin gets the pressures of the sensors at the pump ports
+	fTwinPA        : LREAL;             // those pressures as the twin gets them [Pa]: held while the valves are closed
+	fTwinPB        : LREAL;
+	nValvesOpenCycles  : INT;           // cycles since the load-holding valves were opened (counts up to nPumpPressureDelay)
+	nPumpPressureDelay : INT := 300;    // cycles after the valves open before the pump-side pressures are followed again
+	stRef          : ST_MotionRef;
+	stTwin         : ST_TwinEstimate;
+	fSpeedRef      : LREAL;             // speed command to the crane [rpm]
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[// 1. mode logic (the blocks of the last cycle can ask for a stop)
+bIoValid := bVirtualActive OR ((G_Inputs.nIoState = nIoStateOp) AND NOT G_Inputs.bIoWcState);
+fbMode(bIoValid := bIoValid,
+       bStopRequest := fbController.bFollowingError OR ((eCaseActive = E_ControlCase.B) AND fbSimFeedforward.bFault));
+// (also with invalid inputs, for the virtual crane)
+IF fbMode.bAtOff OR NOT bIoValid THEN
+	bVirtualActive := bVirtualCrane;
+END_IF
+
+// 2. read the crane
+IF bVirtualActive THEN
+	iCrane := fbVirtualCrane;
+ELSE
+	iCrane := fbRealCrane;
+END_IF
+stMeas := iCrane.Read();
+
+// 3. reference
+fbReference(bRun := fbMode.bRun, bRestart := fbMode.bAtOff OR NOT bIoValid, fPiston := stMeas.fPiston);
+stRef := fbReference.stRef;
+// case and switches are taken over when no run is active and the motion is at its start
+IF NOT fbMode.bRun AND fbReference.bAtStart THEN
+	eCaseActive := eCase;
+	bPositionFeedbackActive := bPositionFeedback;
+	bTwinDampingActive := bTwinDamping;
+	bTwinFeedforwardActive := bTwinFeedforward;
+END_IF
+
+// 4. the two twins: sensor fusion and simulation only
+// The twin takes the cylinder pressures from the sensor pair at the cylinder ports.
+stMeasTwin := stMeas;
+stMeasTwin.fPA := stMeas.fPA400;
+stMeasTwin.fPB := stMeas.fPB400;
+// Or from the sensors at the pump ports. With the load-holding valves closed the pump side is not at
+// the cylinder pressure, so these are followed only while the valves are open and held otherwise.
+IF fbMode.bAtOff THEN
+	bTwinPumpActive := bTwinPumpPressures;
+END_IF
+IF stMeas.bValvesOpen THEN
+	IF nValvesOpenCycles < nPumpPressureDelay THEN
+		nValvesOpenCycles := nValvesOpenCycles + 1;
+	END_IF
+ELSE
+	nValvesOpenCycles := 0;
+END_IF
+IF nValvesOpenCycles >= nPumpPressureDelay THEN
+	IF bVirtualActive THEN
+		// virtual crane: the pump ports of the plant model
+		fTwinPA := fbVirtualCrane.fPumpPA;
+		fTwinPB := fbVirtualCrane.fPumpPB;
+	ELSE
+		fTwinPA := G_Sensors.fP4*1.0E5;
+		fTwinPB := G_Sensors.fP5*1.0E5;
+	END_IF
+END_IF
+IF bTwinPumpActive THEN
+	stMeasTwin.fPA := fTwinPA;
+	stMeasTwin.fPB := fTwinPB;
+END_IF
+fbTwin(stMeas := stMeasTwin);
+stTwin := fbTwin.stEst;
+fbSimFeedforward(bRun := fbMode.bRun AND (eCaseActive = E_ControlCase.B), bRestart := fbReference.bAtStart,
+                 stRef := fbReference.stMotion, fPayload := fbTwin.fPayloadSet);   // the motion alone: the model stands at its start during the initialisation
+
+// the feedforward from the twin: only in the motion, with a valid twin, and if selected
+fbTwinFf(bActive := bTwinFeedforwardActive AND fbMode.bRun AND stRef.bReleased AND (NOT stRef.bInitialising) AND stTwin.bValid,
+         fPosRef := stRef.fPosition, fVelRef := stRef.fVelocity, fPayload := stTwin.fPayload,
+         fDampGain := stTwin.fDampGain, fDampPole := stTwin.fDampPole);
+
+// 5. controller
+fbController(eCase := eCaseActive, bPositionFeedback := bPositionFeedbackActive, bTwinDamping := bTwinDampingActive, bRun := fbMode.bRun,
+             stRef := stRef, stMeas := stMeas, stTwin := stTwin, fSimFeedforward := fbSimFeedforward.fSpeedRef,
+             bTwinFeedforward := bTwinFeedforwardActive, stFf := fbTwinFf.stFf);
+CASE fbMode.eMode OF
+	E_CraneMode.Manual:
+		fSpeedRef := G_Sensors.fJoystickY*fManualGain;
+	E_CraneMode.Auto:
+		fSpeedRef := fbController.fSpeedRef;
+ELSE
+	fSpeedRef := 0.0;
+END_CASE
+
+// 6. write the crane
+iCrane.Write(fSpeedRef := fSpeedRef, bEnable := fbMode.bEnable, bValveOpen := fbMode.bValveOpen);
+IF bVirtualActive THEN
+	// with the virtual crane the real drive gets what mode Off gives it
+	fbRealCrane.Write(fSpeedRef := 0.0, bEnable := FALSE, bValveOpen := FALSE);
+END_IF
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

@@ -1,0 +1,101 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_ModeLogic" Id="{0dae9c3b-6abb-4343-ad9a-068e480cd565}" SpecialFunc="None">
+    <Declaration><![CDATA[// Control box: mode switch, green and red button, lights.
+//   Off     nothing is enabled
+//   Manual  the joystick sets the pump speed; the green button opens the
+//           load-holding valves while it is held
+//   Auto    motion reference and controller. A run starts when the green button
+//           is pressed in Auto and lasts while it is held
+// In Manual and in Auto the drive has power (bEnable).
+//
+// Nothing is enabled before the mode switch has been at Off for fOffTime with
+// valid inputs (bReady). A run does not start by itself, also not at a PLC start
+// with the button held. The red button latches a stop, which is released at Off.
+// The program can ask for the same stop (bStopRequest).
+FUNCTION_BLOCK FB_ModeLogic
+VAR_INPUT
+	bIoValid     : BOOL;                // the inputs of the control box can be trusted
+	bStopRequest : BOOL;                // stop asked for by the program; latched like the red button
+END_VAR
+VAR_OUTPUT
+	eMode        : E_CraneMode;
+	bAtOff       : BOOL;                // the switch really is at Off: both selector inputs FALSE and the inputs valid
+	bReady       : BOOL;                // the mode switch has been at Off with valid inputs
+	bEnable      : BOOL;                // drive power and drive enabled
+	bValveOpen   : BOOL;                // load-holding valves open
+	bRun         : BOOL;                // an automatic run is active
+	bStopLatched : BOOL;
+	bStoppedByProgram : BOOL;           // the latched stop came from bStopRequest
+END_VAR
+VAR
+	fOffTimer  : LREAL;                 // [s]
+	fOffTime   : LREAL := 0.5;          // [s]
+	fTs        : LREAL := 1.0E-3;
+	bStartPrev : BOOL;                  // green button in the last cycle
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[// ---- mode switch -----------------------------------------------------------------
+// both selector inputs at once is not a position of the switch: taken as Off
+IF G_Inputs.bManualModeSelector AND NOT G_Inputs.bAutoModeSelector THEN
+	eMode := E_CraneMode.Manual;
+ELSIF G_Inputs.bAutoModeSelector AND NOT G_Inputs.bManualModeSelector THEN
+	eMode := E_CraneMode.Auto;
+ELSE
+	eMode := E_CraneMode.Off;
+END_IF
+bAtOff := bIoValid AND NOT G_Inputs.bManualModeSelector AND NOT G_Inputs.bAutoModeSelector;
+
+// ---- ready: the switch has been at Off for fOffTime; lost with the inputs ----------
+IF bAtOff THEN
+	fOffTimer := MIN(fOffTimer + fTs, fOffTime);
+ELSE
+	fOffTimer := 0.0;
+END_IF
+IF fOffTimer >= fOffTime THEN
+	bReady := TRUE;
+END_IF
+IF NOT bIoValid THEN
+	bReady := FALSE;
+END_IF
+
+// ---- stop latch ------------------------------------------------------------------
+IF G_Inputs.bStopButton THEN
+	bStopLatched := TRUE;
+END_IF
+IF bStopRequest AND NOT bStopLatched THEN
+	bStopLatched := TRUE;
+	bStoppedByProgram := TRUE;
+END_IF
+IF bAtOff AND NOT G_Inputs.bStopButton THEN
+	bStopLatched := FALSE;
+	bStoppedByProgram := FALSE;
+END_IF
+
+// ---- enables ---------------------------------------------------------------------
+bEnable := bReady AND (eMode <> E_CraneMode.Off) AND NOT bStopLatched;
+
+// an automatic run: starts with the press of the green button, ends when it is released
+IF bEnable AND (eMode = E_CraneMode.Auto) AND G_Inputs.bStartButton AND NOT bStartPrev THEN
+	bRun := TRUE;
+END_IF
+IF NOT bEnable OR (eMode <> E_CraneMode.Auto) OR NOT G_Inputs.bStartButton THEN
+	bRun := FALSE;
+END_IF
+bStartPrev := G_Inputs.bStartButton;
+
+IF eMode = E_CraneMode.Manual THEN
+	bValveOpen := bEnable AND G_Inputs.bStartButton;
+ELSE
+	bValveOpen := bRun;
+END_IF
+
+// ---- lights ----------------------------------------------------------------------
+G_Outputs.bGreenLight := bValveOpen;
+// red: a stop is latched, or the red button is pressed (visible in mode Off too)
+G_Outputs.bRedLight := bStopLatched OR G_Inputs.bStopButton;
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

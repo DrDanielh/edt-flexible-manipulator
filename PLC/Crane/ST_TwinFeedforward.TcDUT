@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="ST_TwinFeedforward" Id="{bb694605-d69b-479a-a3ef-94c4153a3873}">
+    <Declaration><![CDATA[// Output of FB_TwinFeedforward: what the feedforward from the twin's model adds to the
+// controller. All of it but fPayload is zero while the motion does not run.
+TYPE ST_TwinFeedforward :
+STRUCT
+	bActive      : BOOL;    // the feedforward is computing: the motion runs, the twin is valid and the feedforward is selected
+	fSpeed       : LREAL;   // pulse on the speed command [rpm]: the rate of the lead that bending and oil compression need
+	fPosLead     : LREAL;   // lead on the piston reference of the PI controller [m]: the extra bending under the reference acceleration
+	fPressureExp : LREAL;   // part of the load pressure that the reference acceleration explains [Pa]: taken out of what the pressure feedback sees
+	fDampExpTwin : LREAL;   // the part that the reference acceleration explains in the damping term of the twin [rad/s]
+	fAccRef      : LREAL;   // reference acceleration, averaged [m/s^2]
+	fPayload     : LREAL;   // payload the coefficients were taken for [kg]
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

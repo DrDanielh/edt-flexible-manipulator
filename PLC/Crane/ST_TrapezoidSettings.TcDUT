@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="ST_TrapezoidSettings" Id="{beca29a2-1468-4bc8-9c6d-861c246fb14e}">
+    <Declaration><![CDATA[// The motion of an automatic run: move from fStart to fEnd with a trapezoidal
+// velocity, hold, move back. After every start of a run the reference stands
+// still for fWaitTime. Then the piston is brought to fStart at fInitVelocity and
+// stands there for fInitTime (initialisation).
+TYPE ST_TrapezoidSettings :
+STRUCT
+	fStart    : LREAL := 0.05;      // [m]
+	fEnd      : LREAL := 0.45;      // [m]
+	fVelocity : LREAL := 0.025;     // [m/s]
+	fRampTime : LREAL := 1.0;       // acceleration and deceleration time [s]
+	fWaitTime : LREAL := 5.0;       // standing still after every start of a run, command zero [s]; at least 3 s (FB_MotionReference)
+	fHoldTime : LREAL := 10.0;      // standing at fEnd [s]; 10 s, because case A0 does not come to rest in 5 s
+	fInitVelocity : LREAL := 0.005; // initialisation: velocity of the move to fStart [m/s], at most 0.01
+	fInitTime     : LREAL := 10.0;  // initialisation: standing at fStart before the motion begins [s]
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

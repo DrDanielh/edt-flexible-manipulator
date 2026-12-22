@@ -1,0 +1,244 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_CraneController" Id="{c03e3d72-c7c0-4a45-926e-58ce0893e57f}" SpecialFunc="None">
+    <Declaration><![CDATA[// Speed command of an automatic run [rpm]:
+//
+//     n = uFF + uPI - uD
+//
+//   uFF  velocity feedforward (FB_VelocityFeedforward) or, in case B, the
+//        command of the simulation-only twin (FB_SimFeedforward)
+//   uPI  PI controller on the piston position (FB_PositionPI);
+//        bPositionFeedback = FALSE gives the open-loop version of a case
+//   uD   damping: pressure feedback (FB_PressureFeedback), or with
+//        bTwinDamping the term from the deflection that the twin estimates
+//
+// Case D raises the piston reference by the estimated sag, so that the tip
+// follows the reference. The correction comes in at no more than fMaxCorrRate;
+// with bCorrInInit it comes in already while the reference stands at the start.
+// bTwinFeedforward adds the feedforward from the twin's model (stFf): a pulse on
+// the command, a lead on the piston reference, and the expected part taken out
+// of the damping term. Not in case B.
+// Case A0 has no damping and its PI gains are scaled by fPiScaleA0, because the
+// benchmark gains are only stable together with the pressure feedback.
+//
+// Start of a run: the command is zero until the reference releases it
+// (stRef.bReleased); the pressure feedback acts from 2 s. During the
+// initialisation (stRef.bInitialising) the terms of case A0 are used and the
+// command is limited to fInitSpeedLimit, whatever is selected.
+// A position error above fMaxStartError at the release, or above fMaxPosError
+// afterwards in closed loop, sets bFollowingError and the command to zero.
+FUNCTION_BLOCK FB_CraneController
+VAR_INPUT
+	eCase             : E_ControlCase;
+	bPositionFeedback : BOOL := TRUE;
+	bTwinDamping      : BOOL;           // TRUE: damping from the twin's estimated deflection instead of the pressure feedback (cases A to D)
+	bRun              : BOOL;
+	stRef             : ST_MotionRef;
+	stMeas            : ST_CraneMeasurement;
+	stTwin            : ST_TwinEstimate;
+	fSimFeedforward   : LREAL;          // from FB_SimFeedforward [rpm]
+	bTwinFeedforward  : BOOL;           // TRUE: the feedforward from the twin's model is used in the motion (not in case B, not in the initialisation)
+	stFf              : ST_TwinFeedforward;   // from FB_TwinFeedforward
+END_VAR
+VAR_OUTPUT
+	fSpeedRef : LREAL;                  // [rpm]
+	fPosError : LREAL;                  // piston position minus its reference [mm]
+	fPosCorrUsed : LREAL;               // the correction of the piston reference in use (case D) [m]
+	fUff      : LREAL;                  // the terms of the command [rpm]
+	fUpi      : LREAL;
+	fUd       : LREAL;
+	fUacc     : LREAL;                  // pulse of the feedforward from the twin [rpm]; 0 while it is not used
+	bTwinFf   : BOOL;                   // the feedforward from the twin is in the command in this cycle
+	bTwinUsed : BOOL;                   // case D is in use and the twin is valid: its sag correction goes into the reference
+	bTwinDamps : BOOL;                  // the damping comes from the twin (bTwinDamping, twin valid)
+	bFollowingError : BOOL;             // the position error is too large (see above): the run is to be stopped
+END_VAR
+VAR
+	fbVff  : FB_VelocityFeedforward;
+	fbPi   : FB_PositionPI;
+	fbDamp : FB_PressureFeedback;
+	fbDampExp : FB_PressureFeedback;    // the pressure feedback filter on the part of the load pressure that the reference acceleration explains
+	bUsePressureFb : BOOL;
+	bReleasedPrev  : BOOL;
+	bInitPrev      : BOOL;
+	eCaseUsed      : E_ControlCase;     // case and switches in use: the selected ones, or case A0 in closed loop during the initialisation
+	bFeedbackUsed  : BOOL;
+	bTwinDampingUsed : BOOL;
+	bCorrInInitNow   : BOOL;            // this cycle is in the initialisation and the correction of case D is wanted there (bCorrInInit)
+	bCorrInInitUsed  : BOOL;            // bCorrInInit as taken over while no run was active
+	fScale, fPosRef, fVelRef, fUpressure, fUtwin, fLimitUsed, fPiLimitUsed : LREAL;
+	// settings
+	fKp          : LREAL := 1.26E+5;    // benchmark PI gains [rpm/m], [rpm/(m s)]
+	fKi          : LREAL := 1.19E+5;
+	fPiScaleA0   : LREAL := 0.1;        // PI gains in case A0, relative to the benchmark gains
+	fSpeedLimit  : LREAL := 2800.0;     // limit of the command [rpm]
+	fInitSpeedLimit : LREAL := 250.0;   // limit of the command and of the PI controller during the initialisation [rpm]
+	fPiLimit     : LREAL := 3200.0;     // limit of the PI controller outside the initialisation [rpm] (the benchmark value)
+	fMaxStartError : LREAL := 10.0;     // a larger position error at the release stops the run [mm]
+	fMaxPosError : LREAL := 20.0;       // closed loop: a larger position error after the release stops the run [mm]
+	// limits on what the twin may add
+	fMaxPosCorr  : LREAL := 0.02;       // [m]
+	fMaxCorrRate : LREAL := 0.002;      // rate at which the correction of the reference is brought in and taken out [m/s]
+	bCorrInInit  : BOOL;                // TRUE: case D brings the correction in while the reference stands at the start of the motion
+	fStandVel    : LREAL := 1.0E-6;     // the reference "stands" below this velocity [m/s]
+	fTs          : LREAL := 1.0E-3;     // sample time [s]
+	fCorrTarget  : LREAL;
+	fPosCorrPrev : LREAL;
+	fMaxVelCorr  : LREAL := 0.02;       // [m/s]
+	fMaxTwinDamp : LREAL := 300.0;      // [rpm]
+	fMaxTwinFf   : LREAL := 300.0;      // limit of the feedforward pulse and of the part it takes out of the pressure feedback [rpm]
+	fMaxPosLead  : LREAL := 0.001;      // limit of the lead on the piston reference from the feedforward [m]
+	fRad2Rpm     : LREAL := 9.549296585513721;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[// ---- initialisation: case A0 (no damping term, gentle PI gains), whatever is selected --
+eCaseUsed := eCase;
+bFeedbackUsed := bPositionFeedback;
+bTwinDampingUsed := bTwinDamping;
+IF stRef.bInitialising THEN
+	eCaseUsed := E_ControlCase.A0;
+	bFeedbackUsed := TRUE;
+	bTwinDampingUsed := FALSE;
+END_IF
+
+// ---- which terms the case uses ---------------------------------------------------
+bUsePressureFb := TRUE;
+bTwinUsed := FALSE;
+fScale := 1.0;
+CASE eCaseUsed OF
+	E_ControlCase.A0:
+		bUsePressureFb := FALSE;
+		fScale := fPiScaleA0;
+	E_ControlCase.A, E_ControlCase.B, E_ControlCase.C:
+		;
+	E_ControlCase.D:
+		// without a valid twin, case D is case A
+		bTwinUsed := stTwin.bValid;
+END_CASE
+// damping from the twin instead of the pressure feedback, if asked for and possible
+bTwinDamps := bTwinDampingUsed AND bUsePressureFb AND stTwin.bValid;
+// the feedforward from the twin: in the motion only, and not beside the simulation-based feedforward of case B
+bTwinFf := bTwinFeedforward AND bRun AND stRef.bReleased AND (NOT stRef.bInitialising) AND stFf.bActive AND (eCaseUsed <> E_ControlCase.B);
+IF bTwinDamps THEN
+	bUsePressureFb := FALSE;
+END_IF
+
+// ---- reference: piston space, or tip space in case D -----------------------------
+fPosRef := stRef.fPosition;
+fVelRef := stRef.fVelocity;
+fCorrTarget := 0.0;
+// with bCorrInInit the correction of case D is already wanted in the initialisation.
+// The setting is taken over only while no run is active.
+IF NOT bRun THEN
+	bCorrInInitUsed := bCorrInInit;
+END_IF
+bCorrInInitNow := bCorrInInitUsed AND bRun AND stRef.bInitialising AND (eCase = E_ControlCase.D);
+IF bTwinUsed OR (bCorrInInitNow AND stTwin.bValid) THEN
+	fCorrTarget := LIMIT(-fMaxPosCorr, stTwin.fPosCorr, fMaxPosCorr);
+END_IF
+fPosCorrPrev := fPosCorrUsed;
+IF bRun AND NOT stRef.bInitialising THEN
+	fPosCorrUsed := fPosCorrUsed + LIMIT(-fMaxCorrRate*fTs, fCorrTarget - fPosCorrUsed, fMaxCorrRate*fTs);
+ELSIF bCorrInInitNow THEN
+	// with bCorrInInit the correction comes in at the same rate while the reference stands, and
+	// starts from zero in the first cycle of the initialisation.
+	IF NOT bInitPrev THEN
+		fPosCorrUsed := 0.0;
+		fPosCorrPrev := 0.0;
+	END_IF
+	IF ABS(stRef.fVelocity) < fStandVel THEN
+		fPosCorrUsed := fPosCorrUsed + LIMIT(-fMaxCorrRate*fTs, fCorrTarget - fPosCorrUsed, fMaxCorrRate*fTs);
+	END_IF
+ELSE
+	// no run, or the initialisation: no correction
+	fPosCorrUsed := 0.0;
+	fPosCorrPrev := 0.0;
+END_IF
+fPosRef := fPosRef + fPosCorrUsed;
+IF bTwinFf THEN
+	// the piston has to be ahead by the extra bending under the reference acceleration
+	fPosRef := fPosRef + LIMIT(-fMaxPosLead, stFf.fPosLead, fMaxPosLead);
+END_IF
+// velocity feedforward of the correction in use
+fVelRef := fVelRef + LIMIT(-fMaxVelCorr, (fPosCorrUsed - fPosCorrPrev)/fTs, fMaxVelCorr);
+
+// ---- the three blocks of the benchmark controller ---------------------------------
+fbVff(fVelocity := fVelRef);
+// during the initialisation the PI controller has the limit of the command (no wind-up)
+fLimitUsed := fSpeedLimit;
+fPiLimitUsed := fPiLimit;
+IF stRef.bInitialising THEN
+	fLimitUsed := MIN(fSpeedLimit, fInitSpeedLimit);
+	fPiLimitUsed := MIN(fPiLimit, fInitSpeedLimit);
+END_IF
+fbPi(bRun := bRun, bHoldIntegrator := NOT stRef.bReleased OR NOT bFeedbackUsed, fReference := fPosRef, fPosition := stMeas.fPiston,
+     fKp := fKp*fScale, fKi := fKi*fScale, fLimit := fPiLimitUsed);
+fbDamp(bRun := bRun, fTime := stRef.fTime, fPA := stMeas.fPA400, fPB := stMeas.fPB400);
+// the same filter on the load pressure that the reference acceleration explains
+fbDampExp(bRun := bRun, fTime := fbDamp.fDelay + 1.0, fPA := stFf.fPressureExp, fPB := 0.0,
+          fGain := fbDamp.fGain, fPole := fbDamp.fPole, fDelay := fbDamp.fDelay, fLimit := fbDamp.fLimit);
+fPosError := -1000.0*fbPi.fError;
+
+// ---- the terms of the command -------------------------------------------------------
+IF eCaseUsed = E_ControlCase.B THEN
+	fUff := fSimFeedforward;
+ELSE
+	fUff := fbVff.fSpeed;
+END_IF
+
+fUpi := 0.0;
+IF bFeedbackUsed THEN
+	fUpi := fbPi.fSpeed;
+END_IF
+
+fUpressure := 0.0;
+IF bUsePressureFb THEN
+	fUpressure := fbDamp.fSpeed;
+	IF bTwinFf THEN
+		// limited like the pulse
+		fUpressure := fUpressure - LIMIT(-fMaxTwinFf, fbDampExp.fSpeed, fMaxTwinFf);
+	END_IF
+END_IF
+fUtwin := 0.0;
+IF bTwinDamps THEN
+	// the twin gives a speed correction to be added; as a damping term it is -uD
+	IF bTwinFf THEN
+		fUtwin := LIMIT(-fMaxTwinDamp, (stTwin.fDampSpeed - stFf.fDampExpTwin)*fRad2Rpm, fMaxTwinDamp);
+	ELSE
+		fUtwin := LIMIT(-fMaxTwinDamp, stTwin.fDampSpeed*fRad2Rpm, fMaxTwinDamp);
+	END_IF
+END_IF
+fUd := fUpressure - fUtwin;
+fUacc := 0.0;
+IF bTwinFf THEN
+	fUacc := LIMIT(-fMaxTwinFf, stFf.fSpeed, fMaxTwinFf);
+END_IF
+
+// ---- the command -----------------------------------------------------------------
+IF bRun AND stRef.bReleased THEN
+	IF bTwinFf THEN
+		fSpeedRef := LIMIT(-fLimitUsed, fUff + fUacc + fUpi - fUd, fLimitUsed);
+	ELSE
+		fSpeedRef := LIMIT(-fLimitUsed, fUff + fUpi - fUd, fLimitUsed);
+	END_IF
+ELSE
+	fSpeedRef := 0.0;
+END_IF
+
+// ---- a run that has gone wrong is stopped (latched in FB_ModeLogic) ----------------
+IF bRun AND stRef.bReleased AND (NOT bReleasedPrev OR (bInitPrev AND NOT stRef.bInitialising)) THEN
+	// the cycle of the release, and the cycle in which the motion begins after the initialisation
+	bFollowingError := ABS(fPosError) > fMaxStartError;
+ELSE
+	bFollowingError := bRun AND stRef.bReleased AND bFeedbackUsed AND (ABS(fPosError) > fMaxPosError);
+END_IF
+bReleasedPrev := bRun AND stRef.bReleased;
+bInitPrev := bRun AND stRef.bInitialising;
+IF bFollowingError THEN
+	fSpeedRef := 0.0;
+END_IF
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

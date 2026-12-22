@@ -1,0 +1,52 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_PositionPI" Id="{884ce36e-6e5b-4170-9269-e1173ba51871}" SpecialFunc="None">
+    <Declaration><![CDATA[// Benchmark controller, PI controller on the piston position, 1 ms:
+//     uPI = Kp*e + integral(Ki*e),   e = reference - position
+// The output is limited to +/-fLimit. What the limit cuts off is taken out of
+// the integrator (back-calculation), so that it does not wind up.
+// Hand-written from the generated block of the Actuators 2025 project.
+FUNCTION_BLOCK FB_PositionPI
+VAR_INPUT
+	bRun            : BOOL;             // FALSE: integrator and output are zero
+	bHoldIntegrator : BOOL;             // TRUE: the integrator is held at zero
+	fReference      : LREAL;            // [m]
+	fPosition       : LREAL;            // [m]
+	fKp             : LREAL;            // [rpm/m]
+	fKi             : LREAL;            // [rpm/(m s)]
+	// settings (defaults: the benchmark controller on the crane)
+	fLimit          : LREAL := 3200.0;  // limit of the output [rpm]
+	fTs             : LREAL := 1.0E-3;  // sample time [s]
+END_VAR
+VAR_OUTPUT
+	fSpeed : LREAL;                     // [rpm]
+	fError : LREAL;                     // reference minus position [m]
+END_VAR
+VAR
+	fIntegral  : LREAL;                 // [rpm]
+	fUnlimited : LREAL;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[IF NOT bRun THEN
+	fIntegral := 0.0;
+	fSpeed := 0.0;
+	fError := 0.0;
+	RETURN;
+END_IF
+
+fError := fReference - fPosition;
+IF bHoldIntegrator THEN
+	fIntegral := 0.0;
+END_IF
+fUnlimited := fKp*fError + fIntegral;
+fSpeed := LIMIT(-fLimit, fUnlimited, fLimit);
+IF fKp > 0.0 THEN
+	fIntegral := fIntegral + ((fSpeed - fUnlimited)/fKp + fError)*fKi*fTs;
+ELSE
+	fIntegral := 0.0;                   // no proportional gain: the block is not in use
+END_IF
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

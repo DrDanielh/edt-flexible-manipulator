@@ -1,0 +1,11 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <GVL Name="G_Drive" Id="{2d1b629d-cc11-4d00-b108-71723995f44b}">
+    <Declaration><![CDATA[{attribute 'qualified_only'}
+VAR_GLOBAL
+
+DriveAxisRef : AXIS_REF;
+
+END_VAR]]></Declaration>
+  </GVL>
+</TcPlcObject>

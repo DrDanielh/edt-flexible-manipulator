@@ -1,0 +1,26 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_PressureInputScaling" Id="{5fb70142-2745-405f-ae2e-d3e792bcd9e2}" SpecialFunc="None">
+    <Declaration><![CDATA[// Scales the raw value of a pressure transmitter to bar: 0 .. fRawFullScale
+// counts are 0 .. fRange bar, limited to that range.
+// One block for all pressure transmitters of the crane. It replaces
+// FB_PressureInputScaling10bar, ...250bar and ...400bar, which differed only
+// in these two numbers and in the type of the raw value.
+// Set the two numbers where the instance is declared, for example
+//   fbP1 : FB_PressureInputScaling := (fRange := 250.0);
+FUNCTION_BLOCK FB_PressureInputScaling
+VAR_INPUT
+	nRawInput     : DINT;               // raw value of the terminal (INT and UINT both fit)
+	fRange        : LREAL := 250.0;     // pressure at full scale [bar]
+	fRawFullScale : LREAL := 30000.0;   // raw value at full scale: 30000 on the Rexroth S20 station, 32767 on the Beckhoff EL3174
+END_VAR
+VAR_OUTPUT
+	fOutput : LREAL;                    // [bar]
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[fOutput := LIMIT(0.0, DINT_TO_LREAL(nRawInput)/fRawFullScale*fRange, fRange);
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

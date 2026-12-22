@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below. The reference to the paper is added when it is published."
+title: "Control program for embedded digital twin-based control of an electro-hydraulic flexible manipulator"
+type: software
+authors:
+  - family-names: Hagen
+    given-names: Daniel
+    orcid: "https://orcid.org/0000-0003-1367-5405"
+    affiliation: "University of Agder"
+repository-code: "https://github.com/DrDanielh/edt-flexible-manipulator"
+license: MIT
+version: "paper-build-2026-12-22"
+date-released: "2026-12-22"

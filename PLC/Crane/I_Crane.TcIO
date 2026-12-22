@@ -1,0 +1,23 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <Itf Name="I_Crane" Id="{9fd36681-1177-4119-b599-9ce913aae57a}">
+    <Declaration><![CDATA[// The crane as the control program sees it: measurements in, speed command
+// out. FB_RealCrane is the real crane, FB_VirtualCrane the plant
+// model, so the same controller and twin run on the crane and in simulation.
+INTERFACE I_Crane
+]]></Declaration>
+    <Method Name="Read" Id="{c58777ae-ae05-4df8-87dd-51d66d5dc9ab}">
+      <Declaration><![CDATA[METHOD Read : ST_CraneMeasurement
+]]></Declaration>
+    </Method>
+    <Method Name="Write" Id="{bc8e26bb-457a-477c-81ba-baf616908dd6}">
+      <Declaration><![CDATA[METHOD Write
+VAR_INPUT
+	fSpeedRef  : LREAL;     // motor speed command [rpm]
+	bEnable    : BOOL;      // drive power and drive enabled
+	bValveOpen : BOOL;      // load-holding valves open
+END_VAR
+]]></Declaration>
+    </Method>
+  </Itf>
+</TcPlcObject>

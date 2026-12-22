@@ -1,0 +1,16 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="MAIN" Id="{710c49b1-6c28-4dfa-b3ee-ba840c2a49f8}" SpecialFunc="None">
+    <Declaration><![CDATA[// The only program of the PLC task: scale the terminal inputs, run the crane
+// program, then read the laser tracker (ground truth only; the crane program
+// does not use it).
+PROGRAM MAIN
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[P_Inputs();
+P_GreenCrane();
+P_Tracker();
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

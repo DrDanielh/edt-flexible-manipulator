@@ -1,0 +1,164 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_HydSubModel" Id="{5b0d6f2e-3a41-4c7e-9d15-7a2f0c1e8a04}" SpecialFunc="None">
+    <Declaration><![CDATA[// Hydraulic sub-model of the twin: piston-side pressure, flow and leakage.
+// Two states (pressure fPA, leakage correction fQL). Call once per 1 ms, after
+// the boom sub-model, which supplies the piston position and velocity.
+// Its outputs are recorded and not used by any controller.
+//
+// Model: (V/beta)*dpA/dt = kq(x)*KV*w - leakage(pA, pB) - qL - Ap*v
+FUNCTION_BLOCK FB_HydSubModel
+VAR_INPUT
+	fPumpSpeed  : LREAL;                // [rad/s]
+	bValvesOpen : BOOL;                 // load-holding valves open
+	fPB         : LREAL;                // measured rod-side pressure [Pa]
+	fPiston     : LREAL;                // piston position from the boom sub-model [m]
+	fPistonVel  : LREAL;                // piston velocity from the boom sub-model [m/s]
+	fPAMeas     : LREAL;                // measured piston-side pressure [Pa]
+	bNewSample  : BOOL;                 // TRUE when fPAMeas is new and valid this cycle
+	bReset      : BOOL;                 // TRUE: load fPA0, zero leakage correction
+	fPA0        : LREAL;                // initial pressure [Pa]
+	nKq         : INT := 0;             // number of points in the flow factor table; below 2: constant fKFlow
+	aKqX        : ARRAY[1..7] OF LREAL; // stroke [m], rising
+	aKqR        : ARRAY[1..7] OF LREAL; // flow factor at aKqX
+END_VAR
+VAR_OUTPUT
+	fPA      : LREAL;                   // estimated piston-side pressure [Pa]
+	fQL      : LREAL;                   // leakage correction [m^3/s]
+	fInnov   : LREAL;                   // measured minus predicted pressure [Pa]
+	fFlowCyl : LREAL;                   // flow into the cylinder [m^3/s]
+	fLeak    : LREAL;                   // total leakage [m^3/s]
+	fP11     : LREAL;                   // covariance of [fPA; fQL]
+	fP12     : LREAL;
+	fP22     : LREAL;
+END_VAR
+VAR
+	bInit : BOOL;
+	i, j  : INT;
+	fArg, fE2, fTh, fBeta, fDpL, fXc, fKq, fQp, fLeakTot, fV, fDQdp, fDQdq, fG : LREAL;
+	f11, f12, n11, n12, n22, fK1, fK2, fA : LREAL;
+	// parameters
+	fDt    : LREAL := 1.0E-3;
+	fKFlow : LREAL := 1.004;            // factor on the pump flow, as in FB_PlantModel
+	fKV    : LREAL := 10.6E-6/6.283185307179586;   // pump displacement [m^3/rad]
+	fKL    : LREAL := 4.39E-10;         // internal plus external leakage coefficient
+	fAp    : LREAL := 0.0033183072403542195;
+	fVA    : LREAL := 2.0E-3;
+	fVPA   : LREAL := 2.0E-3;
+	fQLMax : LREAL := 2.0E-5;
+	fQ1    : LREAL := 4.0E6;            // process noise variances per call
+	fQ2    : LREAL := 1.0E-16;
+	fR     : LREAL := 1.0E8;            // pressure sensor noise variance [Pa^2]
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[IF bReset OR NOT bInit THEN
+	fPA := fPA0;
+	fQL := 0.0;
+	fP11 := 2.5E11;
+	fP12 := 0.0;
+	fP22 := 4.0E-12;
+	bInit := TRUE;
+END_IF
+
+// effective bulk modulus: 810 MPa + 790 MPa * tanh((pA - 35 bar)/5 bar)
+fArg := (fPA - 35.0E5)/5.0E5;
+IF fArg > 20.0 THEN
+	fTh := 1.0;
+ELSIF fArg < -20.0 THEN
+	fTh := -1.0;
+ELSIF ABS(fArg) < 0.01 THEN
+	fTh := fArg - fArg*fArg*fArg/3.0 + 2.0*fArg*fArg*fArg*fArg*fArg/15.0;
+ELSE
+	fE2 := EXP(2.0*fArg);
+	fTh := (fE2 - 1.0)/(fE2 + 1.0);
+END_IF
+fBeta := 810.0E6 + 790.0E6*fTh;
+
+fDpL := fPA - fPB;
+IF fDpL < 1000.0 THEN
+	fDpL := 1000.0;
+END_IF
+
+IF bValvesOpen THEN
+	IF (nKq < 2) OR (nKq > 7) THEN
+		fKq := fKFlow;
+	ELSE
+		fXc := fPiston;
+		IF fXc < aKqX[1] THEN
+			fXc := aKqX[1];
+		END_IF
+		IF fXc > aKqX[nKq] THEN
+			fXc := aKqX[nKq];
+		END_IF
+		j := 1;
+		FOR i := 1 TO nKq - 1 DO
+			IF fXc >= aKqX[i] THEN
+				j := i;
+			END_IF
+		END_FOR
+		fKq := aKqR[j];
+		IF aKqX[j + 1] > aKqX[j] THEN       // a table that does not rise is not divided by
+			fKq := aKqR[j] + (aKqR[j + 1] - aKqR[j])*(fXc - aKqX[j])/(aKqX[j + 1] - aKqX[j]);
+		END_IF
+	END_IF
+	fQp := fKq*fKV*fPumpSpeed;
+	fLeakTot := fKL*SQRT(fDpL) + fQL;
+	fV := fAp*fPiston + fVA + fVPA;
+	fDQdp := -fKL/(2.0*SQRT(fDpL));
+	fDQdq := -1.0;
+ELSE
+	// pump cut off: oil trapped in the cylinder
+	fQp := 0.0;
+	fLeakTot := 0.0;
+	fV := fAp*fPiston + fVA;
+	fDQdp := 0.0;
+	fDQdq := 0.0;
+END_IF
+
+// prediction
+fG := fBeta/fV;
+fPA := fPA + fG*(fQp - fLeakTot - fAp*fPistonVel)*fDt;
+f11 := 1.0 + fG*fDQdp*fDt;
+f12 := fG*fDQdq*fDt;
+n11 := f11*f11*fP11 + 2.0*f11*f12*fP12 + f12*f12*fP22 + fQ1;
+n12 := f11*fP12 + f12*fP22;
+n22 := fP22 + fQ2;
+
+// correction with the measured pressure
+fInnov := fPAMeas - fPA;
+// a sample that is not a number is ignored
+IF bNewSample AND NOT (fPAMeas <> fPAMeas) THEN
+	fK1 := n11/(n11 + fR);
+	fK2 := n12/(n11 + fR);
+	IF NOT bValvesOpen THEN
+		fK2 := 0.0;
+	END_IF
+	fPA := fPA + fK1*fInnov;
+	fQL := fQL + fK2*fInnov;
+	fA := 1.0 - fK1;
+	fP11 := fA*fA*n11 + fK1*fK1*fR;
+	fP12 := fA*(n12 - fK2*n11) + fK1*fK2*fR;
+	fP22 := fK2*fK2*n11 - 2.0*fK2*n12 + n22 + fK2*fK2*fR;
+ELSE
+	fP11 := n11;
+	fP12 := n12;
+	fP22 := n22;
+END_IF
+
+IF fPA < 0.0 THEN
+	fPA := 0.0;
+END_IF
+IF fQL > fQLMax THEN
+	fQL := fQLMax;
+END_IF
+IF fQL < -fQLMax THEN
+	fQL := -fQLMax;
+END_IF
+
+fFlowCyl := fQp - fLeakTot;
+fLeak := fLeakTot;
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

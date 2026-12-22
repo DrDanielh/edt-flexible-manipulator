@@ -1,0 +1,66 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_SimFeedforward" Id="{b1c7f555-ae33-49f7-88e1-066a65b9e9ab}" SpecialFunc="None">
+    <Declaration><![CDATA[// Simulation-based feedforward of the Actuators 2025 paper (the simulation-only
+// twin). The benchmark controller runs on the plant model, with the simulated
+// piston position and pressures as feedback, and its speed command is used on
+// the crane. No measurement of the crane enters this block.
+// The controller is the same three blocks as on the crane, with the gains
+// tuned for the model, and is stepped with the model at 50 us. When a run is
+// interrupted, model and controller stand still and continue with the run.
+// They are set back to their start state when the motion is at its start.
+FUNCTION_BLOCK FB_SimFeedforward
+VAR_INPUT
+	bRun     : BOOL;
+	bRestart : BOOL;                    // the motion is at its start: model and controller to their start state
+	stRef    : ST_MotionRef;
+	fPayload : LREAL := 307.0;          // payload of the model [kg]; taken over at the start of a motion
+END_VAR
+VAR_OUTPUT
+	fSpeedRef : LREAL;                  // speed command of the simulated controller, times fGain [rpm]
+	bFault    : BOOL;                   // the model has left its range; the feedforward is zero and the run is to be stopped
+END_VAR
+VAR
+	fbPlant : FB_PlantModel;
+	// the benchmark controller with the settings of the model (Actuators 2025, table of control parameters)
+	fbVff   : FB_VelocityFeedforward := (fArea := 0.0033183072403542195, fFlowGain := 0.0033183072403542195/18576.0);
+	fbPi    : FB_PositionPI := (fLimit := 3600.0, fTs := 50.0E-6);
+	fbDamp  : FB_PressureFeedback := (fGain := 3.15E-8*3600.0, fPole := 0.9997, fDelay := -1.0, fLimit := 3600.0);
+	fKp     : LREAL := 16200.0;         // [rpm/m]      (4.5 x 3600)
+	fKi     : LREAL := 30384.0;         // [rpm/(m s)]  (4.22 x 3600 x 2)
+	fGain   : LREAL := 0.98;            // gain on the feedforward, as in the Actuators program (closed loop)
+	fSpeed  : LREAL;
+	nSub    : INT := 20;                // 20 x 50 us = 1 ms
+	i       : INT;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[IF NOT bRun THEN
+	IF bRestart THEN
+		fbPlant.fPayload := fPayload;       // like the other settings: only at the start of a motion
+		fbPi(bRun := FALSE);
+		fbDamp(bRun := FALSE);
+		fbPlant.Reset();
+		bFault := FALSE;
+	END_IF
+	fSpeedRef := 0.0;
+	RETURN;
+END_IF
+
+FOR i := 1 TO nSub DO
+	fbVff(fVelocity := stRef.fVelocity);
+	fbPi(bRun := TRUE, bHoldIntegrator := FALSE, fReference := stRef.fPosition, fPosition := fbPlant.fPiston,
+	     fKp := fKp, fKi := fKi);
+	fbDamp(bRun := TRUE, fTime := stRef.fTime, fPA := fbPlant.fPA, fPB := fbPlant.fPB);
+	fSpeed := fbVff.fSpeed + fbPi.fSpeed - fbDamp.fSpeed;
+	fbPlant.SubStep(fSpeedRef := fSpeed);
+END_FOR
+fSpeedRef := fSpeed*fGain;
+bFault := fbPlant.bFault;
+IF bFault THEN
+	fSpeedRef := 0.0;
+END_IF
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

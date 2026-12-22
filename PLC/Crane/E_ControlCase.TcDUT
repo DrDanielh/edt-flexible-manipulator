@@ -1,0 +1,19 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="E_ControlCase" Id="{468fe7fa-7a5b-462a-8fe1-bdce588cc40d}">
+    <Declaration><![CDATA[// The control cases of the paper. FB_CraneController forms the speed command
+//   n = uFF + uPI - uD
+// and the case decides which terms are used.
+{attribute 'qualified_only'}
+TYPE E_ControlCase :
+(
+	A0 := 0,    // velocity feedforward + PI with reduced gains, no damping
+	A  := 1,    // A0 + pressure feedback: the benchmark controller
+	B  := 2,    // simulation-based feedforward + PI + pressure feedback (Actuators 2025)
+	C  := 3,    // as A; the sensor-fusion twin only observes
+	D  := 4     // tip space: as A, with the piston reference raised by the sag that the twin estimates
+);
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

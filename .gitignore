@@ -1,0 +1,12 @@
+# TwinCAT build output and local files
+_CompileInfo/
+_Libraries/
+_Boot/
+*.tmc
+*.tpy
+*.dbg
+*.bak
+*.~u
+*.tclrs
+*.suo
+.vs/

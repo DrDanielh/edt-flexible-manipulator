@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="ST_TwinEstimate" Id="{c7ae52fa-a424-47ba-b432-3e0bc8adb8dd}">
+    <Declaration><![CDATA[// Output of FB_EmbeddedDigitalTwin.
+TYPE ST_TwinEstimate :
+STRUCT
+	bValid     : BOOL;      // the estimate can be used
+	bFault     : BOOL;
+	fTipX      : LREAL;     // tip position in the boom pivot frame [m]
+	fTipY      : LREAL;
+	fPayload   : LREAL;     // [kg]
+	fForceDisturbance : LREAL;  // [N]
+	fPistonEst : LREAL;     // [m]
+	fInnov     : LREAL;     // piston innovation [m]
+	fPAEst     : LREAL;     // piston-side pressure of the hydraulic sub-model [Pa]
+	fLeakage   : LREAL;     // estimated total leakage [m^3/s]
+	fPosCorr   : LREAL;     // tip-space control: correction of the piston reference [m]
+	fVelCorr   : LREAL;     // its rate [m/s]
+	fDampSpeed : LREAL;     // damping from the estimated deflection: pump speed correction [rad/s]
+	fDampGain  : LREAL;     // gain of that damping term [rad/s per rad] and the coefficient of its high-pass, as they are set in the
+	fDampPole  : LREAL;     // estimator's add-on that gives fDampSpeed (for FB_TwinFeedforward)
+	// the second boom estimator, which works without the pressure measurements (it runs with FB_EmbeddedDigitalTwin.bFreeEstimator or bDampingWithoutPressure)
+	bDampFree  : BOOL;      // fDampSpeed is taken from it (FB_EmbeddedDigitalTwin.bDampingWithoutPressure)
+	bValidFree : BOOL;      // its estimate can be used
+	fDampSpeedFree : LREAL; // its damping term [rad/s]
+	fTipYFree  : LREAL;     // its tip height in the boom pivot frame [m]
+	fForceFree : LREAL;     // the cylinder force it estimates, friction not included [N]
+	fFrictionScale : LREAL; // scale on the friction law that the boom estimator has learned [-]: friction = (1 + scale) x law
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

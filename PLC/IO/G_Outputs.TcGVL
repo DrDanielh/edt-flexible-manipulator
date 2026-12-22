@@ -1,0 +1,17 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <GVL Name="G_Outputs" Id="{8eab031c-095d-419c-826e-727929929d0a}">
+    <Declaration><![CDATA[{attribute 'qualified_only'}
+VAR_GLOBAL
+	// RIO Rack (EK1100): control box lights
+	// Digital Outputs
+	bGreenLight 			AT %Q* : BOOL;
+	bRedLight 				AT %Q* : BOOL;
+	
+	// Rexroth RIO - Crane Cabinet
+	// S20-DO-16
+	bLhValve 				AT %Q* : BOOL;
+	bCoolerFan 				AT %Q* : BOOL;
+END_VAR]]></Declaration>
+  </GVL>
+</TcPlcObject>

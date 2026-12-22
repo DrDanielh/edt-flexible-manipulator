@@ -1,0 +1,269 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_EmbeddedDigitalTwin" Id="{28e44bd2-efc0-4248-8f1a-9272fa88a3ea}" SpecialFunc="None">
+    <Declaration><![CDATA[// The embedded digital twin: model, sensor fusion and control terms.
+// Call once per 1 ms with the measurements of the crane.
+//   FB_BoomPayloadEstimator  boom model corrected by the piston position:
+//                            deflection, tip position, payload
+//   FB_HydSubModel           hydraulic model: flow and leakage (recorded only)
+//   FB_TwinControlAddOn      sag correction of the reference, damping term
+// The block only computes. FB_CraneController decides whether its outputs are used.
+//
+// With bFreeEstimator a second boom estimator runs without a pressure
+// measurement (FB_BoomPayloadEstimator.bFreeForce) and is recorded. With
+// bDampingWithoutPressure it runs as well and the damping term is taken from it.
+//
+// The twin waits until the inputs are plausible and restarts itself after a
+// jump of the piston signal or a filter fault.
+FUNCTION_BLOCK FB_EmbeddedDigitalTwin
+VAR_INPUT
+	stMeas           : ST_CraneMeasurement;
+	bEnable          : BOOL := TRUE;
+	bReset           : BOOL;            // set TRUE once to restart the filter
+	fPayloadSet      : LREAL := 307.0;  // payload [kg]: start value of the estimate, or the value used if it is not estimated
+	bEstimatePayload : BOOL := TRUE;    // FALSE: the payload is held at fPayloadSet
+	bDampingWithoutPressure : BOOL;     // TRUE: the damping term comes from the estimator without pressure measurement (taken over with the valves closed)
+	bFreeEstimator   : BOOL;            // TRUE: the estimator without pressure measurement runs and is recorded (taken over with the valves closed)
+	bLearnFriction   : BOOL;            // TRUE: the boom estimator learns a scale on the friction law (taken over with the valves closed)
+	bResetFriction   : BOOL;            // set TRUE once: the friction scale goes back to zero (acts only while the twin runs and the valves are closed)
+END_VAR
+VAR_OUTPUT
+	stEst       : ST_TwinEstimate;
+	bInputOk    : BOOL;                 // piston position in range and piston-side pressure above fMinPressure
+	nJumpCount  : UDINT;                // restarts caused by a jump of the piston position
+	nFaultCount : UDINT;                // restarts caused by a filter fault
+	nFreeFaultCount : UDINT;            // restarts of the estimator without pressure measurement caused by a fault of its filter
+END_VAR
+VAR
+	stParam   : ST_CraneParam;
+	fbBoom    : FB_BoomPayloadEstimator;
+	fbHyd     : FB_HydSubModel;
+	fbAddOn   : FB_TwinControlAddOn;
+	fbInit    : FB_BoomModel;           // used at a start, to find the start angle
+	bStarted  : BOOL;
+	bRestart  : BOOL;
+	bJumpRestart : BOOL;
+	fMinPressure : LREAL := 1.0E5;      // [Pa]
+	fMaxStep  : LREAL := 0.002;         // largest believable change of the piston position in one cycle [m]
+	fPistonPrev : LREAL;
+	nOkCount  : INT;
+	nOkStart  : INT := 5;               // cycles of plausible, steady inputs before the twin starts
+	nPayloadHold : INT := 500;          // cycles after a jump restart in which the payload is not corrected
+	nHoldTimer : INT;
+	nValveHold : INT := 6000;           // cycles after the valves open in which the payload is not corrected
+	nValveTimer : INT := 6000;          // starts full: a PLC start with the valves already open is treated like their opening
+	nFaultTimer : INT;
+	nFaultHold : INT := 1000;           // cycles a fault is shown before the restart
+	fPayloadSetPrev : LREAL;
+	bEstimatePayloadPrev : BOOL := TRUE;
+	aX0       : ARRAY[1..8] OF LREAL;
+	aX7       : ARRAY[1..7] OF LREAL;
+	aPhi      : ARRAY[1..3] OF LREAL;
+	fPhi      : LREAL;
+	i         : INT;
+	// the estimator without pressure measurement
+	fbBoomFree  : FB_BoomPayloadEstimator;
+	fbAddOnFree : FB_TwinControlAddOn;
+	fPAFree   : LREAL := 70.0E5;        // nominal pressures it is given instead of the measured ones [Pa]: about the holding
+	fPBFree   : LREAL := 2.0E5;         // pressure with four blocks. What they miss is the force state of the filter
+	bFreeReset : BOOL;
+	bDampFreeUsed : BOOL;
+	bFreeRun  : BOOL;                   // the estimator without pressure measurement runs: asked for, or needed for the damping term
+	bFreeRunPrev : BOOL;
+	bLearnFrictionUsed : BOOL;          // bLearnFriction as taken over while the valves were closed
+	bResetFrictionNow : BOOL;
+	bResetFrictionReq : BOOL;
+	bFreeFaulted : BOOL;                // its filter had a fault since the valves were last closed: it is not used again in this run
+	nFreeFaultTimer : INT;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[// a request to reset the friction scale is good for this cycle only
+bResetFrictionReq := bResetFriction;
+bResetFriction := FALSE;
+
+// which estimator gives the damping term: taken over only with the valves closed
+IF NOT stMeas.bValvesOpen THEN
+	bDampFreeUsed := bDampingWithoutPressure;
+	bFreeRun := bFreeEstimator OR bDampingWithoutPressure;
+	bFreeFaulted := fbBoomFree.bFault;
+	// the learning of the friction scale likewise: never switched in a run
+	bLearnFrictionUsed := bLearnFriction;
+END_IF
+stEst.bDampFree := bDampFreeUsed;
+
+IF NOT bEnable THEN
+	bStarted := FALSE;
+	stEst.bValid := FALSE;
+	stEst.bValidFree := FALSE;
+	RETURN;
+END_IF
+
+// a changed payload setting restarts the filter with the new value
+IF bReset OR (fPayloadSet <> fPayloadSetPrev) OR (bEstimatePayload <> bEstimatePayloadPrev) THEN
+	bRestart := TRUE;
+END_IF
+bReset := FALSE;
+fPayloadSetPrev := fPayloadSet;
+bEstimatePayloadPrev := bEstimatePayload;
+stParam.fMBallast := LIMIT(0.0, fPayloadSet, 600.0);   // the range of the estimate
+
+// ---- the twin runs only on plausible inputs -----------------------------------
+bInputOk := (stMeas.fPA > fMinPressure) AND (stMeas.fPiston > -0.01) AND (stMeas.fPiston < 0.51);
+IF NOT bInputOk THEN
+	bStarted := FALSE;
+	stEst.bValid := FALSE;
+	stEst.bValidFree := FALSE;
+	stEst.bFault := FALSE;
+	nOkCount := 0;
+	RETURN;
+END_IF
+IF NOT bStarted AND (nOkCount < nOkStart) THEN
+	IF ABS(stMeas.fPiston - fPistonPrev) > fMaxStep THEN
+		nOkCount := 0;
+	ELSE
+		nOkCount := nOkCount + 1;
+	END_IF
+	fPistonPrev := stMeas.fPiston;
+	stEst.bValid := FALSE;
+	stEst.bValidFree := FALSE;
+	RETURN;
+END_IF
+
+// ---- a jump of the piston measurement is not a motion of the crane -------------
+// (2 mm per ms is 2 m/s). The filter restarts from the new value and keeps the payload.
+bJumpRestart := FALSE;
+IF bStarted AND (ABS(stMeas.fPiston - fPistonPrev) > fMaxStep) THEN
+	bJumpRestart := NOT bRestart;
+	bRestart := TRUE;
+	nJumpCount := nJumpCount + 1;
+	nHoldTimer := nPayloadHold;
+END_IF
+fPistonPrev := stMeas.fPiston;
+
+// ---- start state: rigid boom at the measured piston position -------------------
+bFreeReset := bRestart OR NOT bStarted OR (nFreeFaultTimer >= nFaultHold) OR (bFreeRun AND NOT bFreeRunPrev);
+IF bFreeReset THEN
+	fPhi := -0.18;
+	FOR i := 1 TO 10 DO
+		aX7[1] := fPhi;  aX7[2] := fPhi;  aX7[3] := fPhi;
+		aX7[4] := 0.0;   aX7[5] := 0.0;   aX7[6] := 0.0;  aX7[7] := 0.0;
+		fbInit(aX := aX7, fPA := stMeas.fPA, fPB := stMeas.fPB, stParam := stParam);
+		fPhi := fPhi - (fbInit.fPiston - stMeas.fPiston)/fbInit.fDxDphi;
+	END_FOR
+	aX0[1] := fPhi;  aX0[2] := fPhi;  aX0[3] := fPhi;
+	aX0[4] := 0.0;   aX0[5] := 0.0;   aX0[6] := 0.0;
+	aX0[7] := 0.0;
+END_IF
+aX0[8] := stParam.fMBallast;
+
+// ---- the payload is held while the load-holding valves are closed and for nValveHold cycles
+// after they open: the piston drops when they open, and with the valves closed the pressure
+// says little about the payload
+IF NOT stMeas.bValvesOpen THEN
+	nValveTimer := nValveHold;
+ELSIF nValveTimer > 0 THEN
+	nValveTimer := nValveTimer - 1;
+END_IF
+
+// ---- boom sub-model and sensor fusion ------------------------------------------
+bResetFrictionNow := bResetFrictionReq AND NOT stMeas.bValvesOpen;
+fbBoom(fPA := stMeas.fPA, fPB := stMeas.fPB, fPistonMeas := stMeas.fPiston, bNewSample := TRUE,
+       bReset := bRestart OR NOT bStarted, aX0 := aX0, bKeepPayload := bJumpRestart,
+       bEstimatePayload := bEstimatePayload, bHoldPayload := (nHoldTimer > 0) OR (nValveTimer > 0),
+       bLearnFriction := bLearnFrictionUsed, bResetFriction := bResetFrictionNow, stParam := stParam);
+IF nHoldTimer > 0 THEN
+	nHoldTimer := nHoldTimer - 1;
+END_IF
+
+// ---- hydraulic sub-model -------------------------------------------------------
+fbHyd(fPumpSpeed := stMeas.fPumpSpeed, bValvesOpen := stMeas.bValvesOpen, fPB := stMeas.fPB,
+      fPiston := fbBoom.fPistonEst, fPistonVel := fbBoom.fPistonVelEst, fPAMeas := stMeas.fPA,
+      bNewSample := TRUE, bReset := bRestart OR NOT bStarted, fPA0 := stMeas.fPA);
+
+// ---- control add-on ------------------------------------------------------------
+aPhi[1] := fbBoom.aX[1];
+aPhi[2] := fbBoom.aX[2];
+aPhi[3] := fbBoom.aX[3];
+fbAddOn(aPhi := aPhi, bReset := bRestart OR NOT bStarted, stParam := stParam);
+
+stEst.bValid := fbBoom.bValid;
+stEst.bFault := fbBoom.bFault;
+stEst.fTipX := fbBoom.fTipX;
+stEst.fTipY := fbBoom.fTipY;
+stEst.fPayload := fbBoom.aX[8];
+stEst.fForceDisturbance := fbBoom.aX[7];
+stEst.fFrictionScale := fbBoom.fFrictionScale;
+stEst.fPistonEst := fbBoom.fPistonEst;
+stEst.fInnov := fbBoom.fInnov;
+stEst.fPAEst := fbHyd.fPA;
+stEst.fLeakage := fbHyd.fLeak;
+stEst.fPosCorr := fbAddOn.fPosCorr;
+stEst.fVelCorr := fbAddOn.fVelCorr;
+stEst.fDampSpeed := fbAddOn.fDampSpeed;
+stEst.fDampGain := fbAddOn.fDampGain;
+stEst.fDampPole := fbAddOn.fDampPole;
+
+// ---- the same boom model without pressure measurement ----------------------------
+// Constant nominal pressures; the cylinder force is estimated from the piston position.
+// The payload is the setting.
+IF bFreeRun THEN
+	IF nFreeFaultTimer >= nFaultHold THEN
+		nFreeFaultCount := nFreeFaultCount + 1;
+		nFreeFaultTimer := 0;               // a fault in the call of the reset is shown for nFaultHold cycles again
+	END_IF
+	fbBoomFree(fPA := fPAFree, fPB := fPBFree, fPistonMeas := stMeas.fPiston, bNewSample := TRUE,
+	           bReset := bFreeReset, aX0 := aX0, bKeepPayload := FALSE,
+	           bEstimatePayload := FALSE, bHoldPayload := FALSE, bFreeForce := TRUE, bLearnFriction := FALSE, stParam := stParam);
+	IF fbBoomFree.bFault THEN
+		bFreeFaulted := TRUE;
+		IF nFreeFaultTimer < nFaultHold THEN
+			nFreeFaultTimer := nFreeFaultTimer + 1;
+		END_IF
+	ELSE
+		nFreeFaultTimer := 0;
+	END_IF
+	aPhi[1] := fbBoomFree.aX[1];
+	aPhi[2] := fbBoomFree.aX[2];
+	aPhi[3] := fbBoomFree.aX[3];
+	fbAddOnFree(aPhi := aPhi, bReset := bFreeReset, stParam := stParam);
+	stEst.bValidFree := fbBoomFree.bValid;
+	stEst.fDampSpeedFree := fbAddOnFree.fDampSpeed;
+	stEst.fTipYFree := fbBoomFree.fTipY;
+	stEst.fForceFree := fPAFree*stParam.fAp - fPBFree*stParam.fAr + fbBoomFree.aX[7];
+ELSE
+	nFreeFaultTimer := 0;
+	stEst.bValidFree := FALSE;
+	stEst.fDampSpeedFree := 0.0;
+	stEst.fTipYFree := 0.0;
+	stEst.fForceFree := 0.0;
+END_IF
+bFreeRunPrev := bFreeRun;
+
+// the damping term from this estimator, if chosen. After a fault of this one the twin stays
+// invalid until the valves have been closed.
+IF bDampFreeUsed THEN
+	stEst.fDampSpeed := fbAddOnFree.fDampSpeed;
+	stEst.fDampGain := fbAddOnFree.fDampGain;
+	stEst.fDampPole := fbAddOnFree.fDampPole;
+	stEst.bValid := fbBoom.bValid AND fbBoomFree.bValid AND NOT bFreeFaulted;
+END_IF
+
+bStarted := TRUE;
+bRestart := FALSE;
+
+// ---- a fault is shown for nFaultHold cycles, then the filter restarts ----------
+IF stEst.bFault THEN
+	nFaultTimer := nFaultTimer + 1;
+	IF nFaultTimer >= nFaultHold THEN
+		nFaultTimer := 0;
+		nFaultCount := nFaultCount + 1;
+		bRestart := TRUE;
+	END_IF
+ELSE
+	nFaultTimer := 0;
+END_IF
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

@@ -1,0 +1,100 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="FB_DriveController" Id="{bc8752d5-1c90-47bc-83b3-7b34454f6cae}" SpecialFunc="None">
+    <Declaration><![CDATA[FUNCTION_BLOCK FB_DriveController
+VAR_INPUT
+	velRef : LREAL;
+	benablePower : BOOL; // Enable power command
+    executeDrive : BOOL; // Execute command
+	
+END_VAR
+
+VAR_IN_OUT
+	inputAxis : AXIS_REF;
+END_VAR
+
+VAR
+	x : LREAL;
+	xDot : LREAL;
+	xDotDot : LREAL;
+	xDotOld : LREAL;
+	direction : DINT; 
+	
+	cycleTime: LREAL;	
+	power : MC_Power;
+    enable : MC_ExtSetPointGenEnable;
+    disable : MC_ExtSetPointGenDisable;
+    reset : MC_Reset;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[cycleTime := 0.001;
+velRef := velRef;
+
+IF benablePower THEN
+    
+    x :=  x + xDot*cycleTime;
+    xDot := velRef;
+    xDotDot := (xDot - xDotOld)/cycleTime;
+    
+ELSE
+    x := inputAxis.NcToPlc.ActPos;
+    xDot := inputAxis.NcToPlc.ActVelo;
+    xDotDot := inputAxis.NcToPlc.ActAcc;
+    
+END_IF
+
+xDotOld := xDot;
+
+reset(
+    Axis := inputAxis,
+    Execute := NOT(benablePower)
+    );
+    
+power(
+    Axis := inputAxis,
+    Enable := benablePower,
+    Enable_Positive := benablePower,
+    Enable_Negative := benablePower
+    );
+
+enable(
+    Axis := inputAxis,
+    Execute := executeDrive AND power.Status
+    );
+    
+disable(
+    Axis := inputAxis,
+    Execute := NOT(benablePower)
+    );
+    
+MC_ExtSetPointGenFeed(
+    Axis := inputAxis,
+    Position := x,
+    Velocity := xDot,
+    Acceleration := xDotDot,
+    Direction := direction // Use the direction input
+    );
+	
+IF xDot = 0.0 AND xDotDot = 0.0 THEN
+	// Standstill
+	direction := 0;
+	
+ELSIF xDot >= 0.0 THEN
+	// Positive motion
+	direction := 1;
+	
+ELSE
+	// Negative motion
+	direction := -1;
+	
+END_IF
+]]></ST>
+    </Implementation>
+    <LineIds Name="FB_DriveController">
+      <LineId Id="120" Count="0" />
+      <LineId Id="123" Count="59" />
+      <LineId Id="2" Count="0" />
+    </LineIds>
+  </POU>
+</TcPlcObject>

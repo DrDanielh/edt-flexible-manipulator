@@ -1,0 +1,57 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4026.21">
+  <GVL Name="G_Inputs" Id="{6317ec5f-2427-48bd-b03b-e77d1f6db99e}">
+    <Declaration><![CDATA[{attribute 'qualified_only'}
+VAR_GLOBAL
+	// RIO Rack (EK1100): control box and crane sensors
+	// Digital Inputs
+	bAutoModeSelector			AT %I* : BOOL;
+	bManualModeSelector			AT %I* : BOOL;
+	bStartButton				AT %I* : BOOL;
+	bStopButton					AT %I* : BOOL;
+	// State and working counter of the terminal that reads the control box. To be linked in the
+	// I/O tree (InfoData State, 8 = operational; WcState, FALSE = data valid). Not linked, the
+	// real crane cannot be enabled.
+	nIoState					AT %I* : UINT;
+	bIoWcState					AT %I* : BOOL;
+	
+	// Analog Inputs 1
+	stJoyY						: ST_AnalogInput;
+	stCylPos 					: ST_AnalogInput;
+	
+	// Analog Inputs 2
+	stPressurePistonSide 		: ST_AnalogInput;
+	stPressureRodSide			: ST_AnalogInput;
+	
+	// Rexroth RIO - Crane Cabinet 
+	// S20-AI-8-1
+	nP1						AT %I* : UINT;
+	nP2						AT %I* : UINT;
+	nP3						AT %I* : UINT;
+	nP4						AT %I* : UINT;
+	nP5						AT %I* : UINT;
+	nP6						AT %I* : UINT;
+	nP7						AT %I* : UINT;
+	// S20-AI-8-1
+	nP8						AT %I* : UINT;
+	nP9						AT %I* : UINT;
+	nP10					AT %I* : UINT;
+	nP11					AT %I* : UINT;
+	nT1						AT %I* : UINT;
+	nT2						AT %I* : UINT;
+	nT3						AT %I* : UINT;
+	nT4						AT %I* : UINT;
+	// S20-AI-8-3
+	nT5						AT %I* : UINT;
+	nT6						AT %I* : UINT;
+	nT7						AT %I* : UINT;
+	nT8						AT %I* : UINT;
+	nT9						AT %I* : UINT;
+	nT10					AT %I* : UINT;
+	nT11					AT %I* : UINT;
+	// S20-DI-16
+	
+	
+END_VAR]]></Declaration>
+  </GVL>
+</TcPlcObject>

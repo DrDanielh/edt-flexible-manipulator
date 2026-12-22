@@ -1,0 +1,293 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_PlantModel" Id="{01cb932e-f1ea-4e2f-aa3e-dedf4d09378d}" SpecialFunc="None">
+    <Declaration><![CDATA[// Plant model of the crane: flexible boom, cylinder and the self-contained
+// electro-hydraulic drive. 12 states, forward Euler at 50 us. It follows the
+// simulation model of the Actuators 2025 paper.
+//
+//   aX[1..3]  segment angles [rad]         aX[4..6]  their rates [rad/s]
+//   aX[7]     pA   piston-side pressure    aX[8]     pB   rod-side pressure [Pa]
+//   aX[9]     pPA  pump port A             aX[10]    pPB  pump port B [Pa]
+//   aX[11]    pacc accumulator pressure    aX[12]    Vg   accumulator gas volume [m^3]
+//
+// The boom is FB_BoomModel. The hydraulics are the pump with leakage, two
+// piloted load-holding valves (taken as open) and the flow-balancing valves to
+// the accumulator. There are no end stops and no pressure relief: outside the
+// stroke, above fMaxPressure or above fMaxVelocity the model stops and reports
+// bFault until Reset.
+FUNCTION_BLOCK FB_PlantModel
+VAR_INPUT
+	fPayload : LREAL := 307.0;          // [kg]
+END_VAR
+VAR_OUTPUT
+	bInit      : BOOL;                  // Reset has been called at least once
+	bFault     : BOOL;
+	fPiston    : LREAL;                 // [m]
+	fPistonVel : LREAL;                 // [m/s]
+	fPA        : LREAL;                 // [Pa]
+	fPB        : LREAL;                 // [Pa]
+	fPumpPA    : LREAL;                 // pressure at pump port A [Pa]
+	fPumpPB    : LREAL;                 // pressure at pump port B [Pa]
+END_VAR
+VAR
+	aX      : ARRAY[1..12] OF LREAL;
+	aX7     : ARRAY[1..7] OF LREAL;
+	stParam : ST_CraneParam;
+	fbBoom  : FB_BoomModel;
+	nSub    : INT := 20;                // sub-steps per call of Step: 20 x 50 us = 1 ms
+	fDt     : LREAL := 50.0E-6;
+	fW, fXc, fXcDot, fPAx, fPBx, fPPA, fPPB, fPAcc, fVg : LREAL;
+	fQP, fQint, fQeA, fQeB, fPx, fKvA, fKvB, fQA, fQB, fQcv8, fK1, fK2, fK, fQ678, fOpen, fQ107 : LREAL;
+	fDpA, fDpB, fDpPA, fDpPB, fSumQ, fVoil, fBetaAcc, fDpAcc, fDVg : LREAL;
+
+	// ---- parameters ----
+	fDR      : LREAL := 0.001;          // damping ratio of the boom
+	fStroke  : LREAL := 0.5;            // [m]
+	fVA      : LREAL := 2.0E-3;         // dead volumes [m^3]
+	fVB      : LREAL := 2.0E-3;
+	fVPA     : LREAL := 2.0E-3;
+	fVPB     : LREAL := 2.0E-3;
+	fVacc    : LREAL := 9.2E-3;         // accumulator volume [m^3]
+	fGamma   : LREAL := 1.4;
+	fBetaMax : LREAL := 1600.0E6;       // bulk modulus [Pa]: beta = mid + half*tanh((p - fPC1)/fPC2)
+	fBetaMin : LREAL := 20.0E6;
+	fPC1     : LREAL := 30.0E5;
+	fPC2     : LREAL := 5.0E5;
+	fKV      : LREAL := 10.6E-6/6.283185307179586;   // pump displacement [m^3/rad]
+	fKFlow   : LREAL := 1.004;          // factor on the pump flow at port A, measured on the crane
+	fKLint   : LREAL := 3.39E-10;       // internal leakage
+	fKLext   : LREAL := 1.0E-10;        // external leakage, each side
+	fAlpha   : LREAL := 3.0;            // pilot ratio
+	fKvLH    : LREAL := 1.2963624322E-6;    // load-holding valve, (110/60000)/sqrt(20e5)
+	fPcrLH   : LREAL := 1.0E5;          // its cracking and fully-open pressure [Pa]
+	fPoLH    : LREAL := 1.2E5;
+	fKvPOCV7 : LREAL := 1.3608276349E-6;    // flow-balancing valve, (100/60000)/sqrt(15e5)
+	fKvCV8   : LREAL := 2.6352313835E-6;    // anti-cavitation check valve, (50/60000)/sqrt(1e5)
+	fKvFilter : LREAL := 3.3333333333E-6;   // filter, (100/60000)/sqrt(2.5e5)
+	fKvOrif10 : LREAL := 1.3608276349E-8;   // orifice, (1/60000)/sqrt(15e5)
+	fPcr     : LREAL := 0.2E5;          // cracking and fully-open pressure of the other valves [Pa]
+	fPo      : LREAL := 0.7E5;
+	fMaxPressure : LREAL := 4.0E7;      // [Pa]
+	fMaxVelocity : LREAL := 2.0;        // piston speed [m/s]; a run at 120 mm/s stays below 0.3 m/s
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Method Name="Reset" Id="{22bb716b-1966-469f-870b-fa3b7239b4ed}">
+      <Declaration><![CDATA[// Start state: the boom at rest with the piston at 50 mm, for the payload fPayload.
+// Segment angles and holding pressure are straight lines in the payload.
+METHOD Reset
+VAR
+	fM : LREAL;
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[fM := MAX(fPayload, 0.0);
+aX[1] := -0.179487380587;
+aX[2] := -0.179813037864 - 1.004905E-5*fM;
+aX[3] := -0.179894562724 - 1.507288E-5*fM;
+aX[4] := 0.0;  aX[5] := 0.0;  aX[6] := 0.0;
+aX[7] := 1037909.5 + 19907.02*fM;       // piston side [Pa]
+aX[8] := 1.0E5;                         // rod side
+aX[9] := aX[7];                         // pump port A: as the piston side
+aX[10] := 0.7E5;  aX[11] := 0.7E5;      // pump port B and accumulator
+aX[12] := 3.94E-3;
+stParam.fDR := fDR;
+stParam.fMBallast := fM;
+bInit := TRUE;
+bFault := FALSE;
+Kinematics();
+fPA := aX[7];
+fPB := aX[8];
+fPumpPA := aX[9];
+fPumpPB := aX[10];
+]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Kinematics" Id="{3df2b972-2125-4adf-a148-ea71d044eebb}">
+      <Declaration><![CDATA[// Piston position, piston velocity and boom accelerations at the present state.
+METHOD PRIVATE Kinematics
+VAR
+	k : INT;                            // own counter: a counter of the block would be shared with the calling loop
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[FOR k := 1 TO 6 DO
+	aX7[k] := aX[k];
+END_FOR
+aX7[7] := 0.0;
+stParam.fMBallast := MAX(fPayload, 0.0);
+fbBoom(aX := aX7, fPA := aX[7], fPB := aX[8], stParam := stParam);
+fPiston := fbBoom.fPiston;
+fPistonVel := fbBoom.fPistonVel;
+]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Beta" Id="{3fbb4f81-6258-46a5-bc3f-70e80b0bc8b4}">
+      <Declaration><![CDATA[// Effective bulk modulus of the oil: low at low pressure (entrained air).
+METHOD PRIVATE Beta : LREAL
+VAR_INPUT
+	fP : LREAL;                         // [Pa]
+END_VAR
+VAR
+	fArg, fE2, fTanh : LREAL;
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[fArg := (fP - fPC1)/fPC2;
+IF fArg > 20.0 THEN
+	fTanh := 1.0;
+ELSIF fArg < -20.0 THEN
+	fTanh := -1.0;
+ELSE
+	fE2 := EXP(2.0*fArg);
+	fTanh := (fE2 - 1.0)/(fE2 + 1.0);
+END_IF
+Beta := 0.5*(fBetaMax + fBetaMin) + 0.5*(fBetaMax - fBetaMin)*fTanh;
+]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Opening" Id="{fb281096-6377-47c6-88e9-6865a0fe9539}">
+      <Declaration><![CDATA[// Opening of a spring-loaded valve, 0 to 1, against the pressure that opens it.
+METHOD PRIVATE Opening : LREAL
+VAR_INPUT
+	fDp     : LREAL;                    // [Pa]
+	fCrack  : LREAL;                    // starts to open [Pa]
+	fOpenAt : LREAL;                    // fully open [Pa]
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[Opening := LIMIT(0.0, (fDp - fCrack)/(fOpenAt - fCrack), 1.0);
+]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Orifice" Id="{1d64b33d-31f7-454b-9012-b28424a49819}">
+      <Declaration><![CDATA[// Orifice law: sign(dp)*sqrt(|dp|).
+METHOD PRIVATE Orifice : LREAL
+VAR_INPUT
+	fDp : LREAL;                        // [Pa]
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF fDp >= 0.0 THEN
+	Orifice := SQRT(fDp);
+ELSE
+	Orifice := -SQRT(-fDp);
+END_IF
+]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="SubStep" Id="{2c8e0b0a-e707-47ab-b7a5-82d354abd448}">
+      <Declaration><![CDATA[// One step of 50 us. The outputs show the state at the start of the step.
+METHOD SubStep
+VAR_INPUT
+	fSpeedRef : LREAL;                  // pump speed [rpm]
+END_VAR
+VAR
+	j : INT;
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT bInit OR bFault THEN
+	RETURN;
+END_IF
+fW := fSpeedRef*0.10471975511965977;    // [rad/s]
+
+// ---- boom and cylinder at the present state ----------------------------------------
+Kinematics();
+fXc := fPiston;
+fXcDot := fPistonVel;
+fPAx := aX[7];  fPBx := aX[8];  fPA := fPAx;  fPB := fPBx;
+fPPA := aX[9];  fPPB := aX[10];  fPAcc := aX[11];  fVg := aX[12];
+fPumpPA := fPPA;  fPumpPB := fPPB;
+IF (fXc < -0.01) OR (fXc > fStroke + 0.01) OR (ABS(fXcDot) > fMaxVelocity) OR (fPAcc < 1.0E3) OR (fVg < 1.0E-6) OR (fVg > fVacc - 1.0E-6)
+   OR (fPAx > fMaxPressure) OR (fPBx > fMaxPressure) OR (fPPA > fMaxPressure) OR (fPPB > fMaxPressure) THEN
+	bFault := TRUE;
+	RETURN;
+END_IF
+
+// ---- pump: delivered flow, internal and external leakage ----------------------------
+fQP   := fKV*fW;
+fQint := fKLint*Orifice(fPPA - fPPB);
+fQeA  := fKLext*Orifice(fPPA - fPAcc);
+fQeB  := fKLext*Orifice(fPPB - fPAcc);
+
+// ---- load-holding valves, piloted from the higher cylinder pressure ----------------
+fPx  := MAX(fPAx, fPBx);
+fKvA := fKvLH*MAX(Opening(fAlpha*fPx - (fAlpha - 1.0)*fPPA - fPAx, fPcrLH, fPoLH), Opening(fPPA - fPAx, fPcrLH, fPoLH));
+fKvB := fKvLH*MAX(Opening(fAlpha*fPx - (fAlpha - 1.0)*fPPB - fPBx, fPcrLH, fPoLH), Opening(fPBx - fPPB, fPcrLH, fPoLH));
+fQA  := fKvA*Orifice(fPPA - fPAx);       // into the piston side
+fQB  := fKvB*Orifice(fPBx - fPPB);       // out of the rod side
+
+// ---- accumulator circuit -------------------------------------------------------------
+// check valve from the accumulator to pump port B
+fQcv8 := fKvCV8*Opening(fPAcc - fPPB, fPcr, fPo)*Orifice(fPAcc - fPPB);
+// pump port B to the accumulator: check valve, piloted valve (pilot: port A) and filter in series
+fK1 := fKvCV8*Opening(fPPB - fPAcc, fPcr, fPo);
+fK2 := fKvPOCV7*Opening(fAlpha*fPPA - (fAlpha - 1.0)*fPAcc - fPPB, fPcr, fPo);
+IF (fK1 < 1.0E-15) OR (fK2 < 1.0E-15) THEN
+	fK := 0.0;
+ELSE
+	fK := 1.0/SQRT(1.0/(fK1*fK1) + 1.0/(fK2*fK2) + 1.0/(fKvFilter*fKvFilter));
+END_IF
+fQ678 := fK*Orifice(fPPB - fPAcc);
+// pump port A to the accumulator: piloted valve (pilot: port B) and orifice in series
+fOpen := Opening(fPAcc - fPPA, fPcr, fPo);
+fK1 := fKvPOCV7*MAX(Opening(fAlpha*fPPB - (fAlpha - 1.0)*fPAcc - fPPA, fPcr, fPo), fOpen);
+fK2 := fKvOrif10*fOpen;
+IF (fK1 < 1.0E-15) OR (fK2 < 1.0E-15) THEN
+	fK := 0.0;
+ELSE
+	fK := 1.0/SQRT(1.0/(fK1*fK1) + 1.0/(fK2*fK2));
+END_IF
+fQ107 := fK*Orifice(fPPA - fPAcc);
+
+// ---- pressure build-up: dp/dt = beta/V * (flow in - flow out) -------------------------
+fDpA  := Beta(fPAx)/(stParam.fAp*fXc + fVA)*(fQA - stParam.fAp*fXcDot);
+fDpB  := Beta(fPBx)/(stParam.fAr*(fStroke - fXc) + fVB)*(-fQB + stParam.fAr*fXcDot);
+fDpPA := Beta(fPPA)/fVPA*(fKFlow*fQP - fQA - fQint - fQeA - fQ107);
+fDpPB := Beta(fPPB)/fVPB*(fQB + fQcv8 + fQint - fQeB - fQP - fQ678);
+fSumQ := fQeA + fQeB - fQcv8 + fQ678 + fQ107;                // into the accumulator
+fVoil := fVacc - fVg;
+fBetaAcc := Beta(fPAcc);
+fDpAcc := fSumQ/(fVoil/fBetaAcc + fVg/(fPAcc*fGamma));
+fDVg   := -fSumQ/(fPAcc*fGamma*fVoil/(fBetaAcc*fVg) + 1.0);
+
+// ---- forward Euler, with the second-order term on the angles ---------------------------
+// As in the simulation model. Below about 5 kg of payload this step is not stable.
+FOR j := 1 TO 3 DO
+	aX[j] := aX[j] + fbBoom.aDx[j]*fDt + 0.5*fbBoom.aDx[j + 3]*fDt*fDt;
+	aX[j + 3] := aX[j + 3] + fbBoom.aDx[j + 3]*fDt;
+END_FOR
+aX[7]  := MAX(aX[7]  + fDpA*fDt, 0.0);
+aX[8]  := MAX(aX[8]  + fDpB*fDt, 0.0);
+aX[9]  := MAX(aX[9]  + fDpPA*fDt, 0.0);
+aX[10] := MAX(aX[10] + fDpPB*fDt, 0.0);
+aX[11] := MAX(aX[11] + fDpAcc*fDt, 0.0);
+aX[12] := LIMIT(0.0, aX[12] + fDVg*fDt, fVacc);
+]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Step" Id="{42b73840-4b97-46f8-affa-8bf13d3b7cb4}">
+      <Declaration><![CDATA[// One control cycle of 1 ms: nSub sub-steps at constant pump speed.
+METHOD Step
+VAR_INPUT
+	fSpeedRef : LREAL;                  // pump speed [rpm]
+END_VAR
+VAR
+	n : INT;
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF NOT bInit THEN
+	Reset();
+END_IF
+FOR n := 1 TO nSub DO
+	SubStep(fSpeedRef := fSpeedRef);
+END_FOR
+]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

@@ -1,0 +1,39 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4026.21">
+  <GVL Name="G_Sensors" Id="{d28c946e-63b0-41ab-8fee-be9b6a0df66e}">
+    <Declaration><![CDATA[{attribute 'qualified_only'}
+VAR_GLOBAL
+	fJoystickY 			: LREAL;
+	fPistonPosition 	: LREAL;		// true stroke of the cylinder [m] (reading corrected, see FB_PositionInputScaling)
+	fPistonReading 		: LREAL;		// linear reading of the position sensor, not corrected [m]: for recordings only
+	fPressurePistonSide : LREAL;
+	fPressureRodSide 	: LREAL;
+	
+	// Crane
+	fP1 				: LREAL;
+	fP2 				: LREAL;
+	fP3 				: LREAL;
+	fP4 				: LREAL;
+	fP5 				: LREAL;
+	fP6 				: LREAL;
+	fP7 				: LREAL;
+	fP8 				: LREAL;
+	fP9 				: LREAL;
+	fP10 			: LREAL;
+	fP11 			: LREAL;
+	fT1 				: LREAL;
+	fT2 				: LREAL;
+	fT3 				: LREAL;
+	fT4 				: LREAL;
+	fT5 				: LREAL;
+	fT6 				: LREAL;
+	fT7 				: LREAL;
+	fT8 				: LREAL;
+	fT9 				: LREAL;
+	fT10 			: LREAL;
+	fT11 			: LREAL;
+	
+END_VAR
+]]></Declaration>
+  </GVL>
+</TcPlcObject>

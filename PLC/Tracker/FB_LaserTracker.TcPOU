@@ -1,0 +1,76 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_LaserTracker" Id="{ec26723d-2647-4c90-a3cc-661539bb9bfc}" SpecialFunc="None">
+    <Declaration><![CDATA[// Laser tracker: position of the reflector in the tracker's own frame from the
+// two angles and the distance, with a check that the samples arrive.
+//
+//   x = d sin(Vt) cos(Hz)      y = d sin(Vt) sin(Hz)      z = d cos(Vt)
+//
+// Hz is the horizontal angle and Vt the vertical angle from the zenith. The
+// frame of the crane is fitted afterwards from recorded data, not here.
+FUNCTION_BLOCK FB_LaserTracker
+VAR_INPUT
+	fAngleHz   : LREAL;                 // horizontal angle [rad]
+	fAngleVt   : LREAL;                 // vertical angle from the zenith [rad]
+	fDistance  : LREAL;                 // distance [fDistanceToMetre gives metres]
+	nTimeStamp : ULINT;                 // time stamp of the tracker [ns]
+	nCycleTime : ULINT;                 // distributed-clock time of the start of this PLC cycle [ns]
+	bIoValid   : BOOL;                  // the box is operational and the data of this cycle are valid
+END_VAR
+VAR_OUTPUT
+	stMeas       : ST_TrackerMeasurement;
+	nNewSamples  : UDINT;               // cycles with a new time stamp
+	nStaleCycles : UDINT;               // cycles with valid data but the same time stamp as the cycle before
+	nStepErrors  : UDINT;               // new time stamps that are not one nominal step after the one before
+	nLastStep    : LINT;                // last step of the time stamp [ns]
+	nMaxStep     : LINT;                // largest step of the time stamp since the data became valid [ns]
+END_VAR
+VAR
+	fDistanceToMetre : LREAL := 1.0;    // 1.0 if the distance comes in metres, 1.0E-3 if in millimetres
+	nNominalStep   : LINT := 1000000;   // [ns] the tracker gives 1000 points per second
+	nStepTolerance : LINT := 100000;    // [ns]
+	nMaxStale      : UDINT := 5;        // valid while fewer cycles than this have passed without a new sample
+	nStale         : UDINT;
+	nPrevTimeStamp : ULINT;
+	bHavePrev      : BOOL;
+	fRadius        : LREAL;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[// ---- position in the frame of the tracker ----------------------------------------
+fRadius := fDistance*fDistanceToMetre;
+stMeas.fX := fRadius*SIN(fAngleVt)*COS(fAngleHz);
+stMeas.fY := fRadius*SIN(fAngleVt)*SIN(fAngleHz);
+stMeas.fZ := fRadius*COS(fAngleVt);
+
+// ---- do the samples arrive? ------------------------------------------------------
+stMeas.bNewSample := bIoValid AND (nTimeStamp <> nPrevTimeStamp);
+IF stMeas.bNewSample THEN
+	nLastStep := ULINT_TO_LINT(nTimeStamp) - ULINT_TO_LINT(nPrevTimeStamp);
+	IF bHavePrev THEN
+		nNewSamples := nNewSamples + 1;
+		nMaxStep := MAX(nMaxStep, nLastStep);
+		IF ABS(nLastStep - nNominalStep) > nStepTolerance THEN
+			nStepErrors := nStepErrors + 1;
+		END_IF
+	END_IF
+	bHavePrev := TRUE;
+	nStale := 0;
+ELSIF bIoValid THEN
+	nStaleCycles := nStaleCycles + 1;
+	nStale := MIN(nStale + 1, nMaxStale);
+ELSE
+	// no valid data: the next sample starts the counting afresh
+	bHavePrev := FALSE;
+	nStale := nMaxStale;
+END_IF
+nPrevTimeStamp := nTimeStamp;
+
+stMeas.nTimeStamp := nTimeStamp;
+stMeas.fSampleAge := LINT_TO_LREAL(ULINT_TO_LINT(nCycleTime) - ULINT_TO_LINT(nTimeStamp))*1.0E-9;
+// a locked reflector gives a distance above zero
+stMeas.bValid := bIoValid AND (fDistance > 0.0) AND (nStale < nMaxStale);
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

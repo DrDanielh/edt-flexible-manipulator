@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_BoomModel" Id="{5b0d6f2e-3a41-4c7e-9d15-7a2f0c1e8a02}" SpecialFunc="None">
+    <Declaration><![CDATA[// Boom-only model driven by the measured cylinder pressures.
+// It runs in the twin and is also the boom
+// of the plant model FB_PlantModel.
+//
+// aX[1..3] segment angles [rad], aX[4..6] rates [rad/s], aX[7] force disturbance [N]
+FUNCTION_BLOCK FB_BoomModel
+VAR_INPUT
+	aX      : ARRAY[1..7] OF LREAL;
+	fPA     : LREAL;                    // piston-side pressure [Pa]
+	fPB     : LREAL;                    // rod-side pressure [Pa]
+END_VAR
+VAR_IN_OUT
+	stParam : ST_CraneParam;
+END_VAR
+VAR_OUTPUT
+	aDx     : ARRAY[1..7] OF LREAL;     // state derivative
+	fPiston : LREAL;                    // piston position [m]
+	fPistonVel : LREAL;                 // piston velocity [m/s]
+	fDxDphi : LREAL;                    // d(piston position)/d(phi1) [m/rad]
+	fTipX   : LREAL;                    // tip position in the pivot frame [m]
+	fTipY   : LREAL;
+END_VAR
+VAR
+	fLSeg, fAc, fIc, fMSeg, fM3, fJSeg, fLmc3, fJ3, fKC, fBC : LREAL;
+	fLm, fPhiM, fR1x, fR1y, fDx, fDy, fL, fUx, fUy : LREAL;
+	fV, fTh, fE2, fFfric, fFcyl : LREAL;
+	c1, s1, c2, s2, c3, s3 : LREAL;
+	r1c1x, r1c1y, r12x, r12y, r2c2x, r2c2y, r23x, r23y, r3c3x, r3c3y : LREAL;
+	r1c2x, r1c2y, r2c3x, r2c3y, r1c3x, r1c3y : LREAL;
+	fWSeg, fW3, fM12, fM23, fFSx, fFSy : LREAL;
+	w1, w2, w3 : LREAL;                 // squared rates
+	ac1x, ac1y, ac2x, ac2y, ac3x, ac3y : LREAL;
+	mr1, mr2, mr3 : LREAL;
+	m11, m12, m13, m21, m22, m23, m31, m32, m33, fDet : LREAL;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[// derived parameters
+fLSeg := stParam.fL0 / 3.0;
+fAc   := stParam.fHc*stParam.fHc - (stParam.fHc - 2.0*stParam.fTc)*(stParam.fHc - 2.0*stParam.fTc);
+fIc   := EXPT(stParam.fHc, 4)/12.0 - EXPT(stParam.fHc - 2.0*stParam.fTc, 4)/12.0;
+fMSeg := fLSeg*fAc*stParam.fRho;
+fM3   := fMSeg + stParam.fMBallast;
+fJSeg := fMSeg*fLSeg*fLSeg/12.0;
+fLmc3 := (fMSeg*fLSeg/2.0 + stParam.fMBallast*fLSeg)/fM3;
+fJ3   := fMSeg*(fLmc3 - fLSeg/2.0)*(fLmc3 - fLSeg/2.0) + stParam.fMBallast*(fLSeg - fLmc3)*(fLSeg - fLmc3);
+fKC   := stParam.fE*fIc/fLSeg;                               // kS/2 with kS = 2*E*Ic/LSeg
+fBC   := stParam.fDR*SQRT(2.0*fJSeg*(2.0*stParam.fE*fIc/fLSeg));
+
+// cylinder kinematics
+fLm   := SQRT(stParam.fXCylMount*stParam.fXCylMount + stParam.fYCylMount*stParam.fYCylMount);
+fPhiM := ASIN(stParam.fYCylMount/fLm);
+fR1x  := stParam.fXCylMount*COS(aX[1] - fPhiM);
+fR1y  := stParam.fXCylMount*SIN(aX[1] - fPhiM);
+fDx   := fR1x - stParam.fL6;
+fDy   := fR1y + stParam.fL5;
+fL    := SQRT(fDx*fDx + fDy*fDy);
+fUx   := fDx/fL;
+fUy   := fDy/fL;
+fPiston    := fL - stParam.fL0Cyl;
+fDxDphi    := fUx*(-fR1y) + fUy*fR1x;
+fPistonVel := fDxDphi*aX[4];
+
+// friction and cylinder force
+fV := fPistonVel;
+IF stParam.fA*fV > 20.0 THEN
+	fTh := 1.0;
+ELSIF stParam.fA*fV < -20.0 THEN
+	fTh := -1.0;
+ELSIF ABS(stParam.fA*fV) < 0.01 THEN
+	// series for small arguments: the exponential form loses digits near zero
+	fE2 := stParam.fA*fV;
+	fTh := fE2 - fE2*fE2*fE2/3.0 + 2.0*fE2*fE2*fE2*fE2*fE2/15.0;
+ELSE
+	fE2 := EXP(2.0*stParam.fA*fV);
+	fTh := (fE2 - 1.0)/(fE2 + 1.0);                           // tanh(a*v)
+END_IF
+fFfric := (1.0 + stParam.fKFric)*(stParam.fFv*fV + fTh*(stParam.fFC + stParam.fFS*EXP(-fV*fTh/stParam.fVS)));   // fKFric = 0.0 gives the law itself, bit for bit
+fFcyl  := fPA*stParam.fAp - fPB*stParam.fAr - fFfric + aX[7];
+
+// position vectors
+c1 := COS(aX[1]);  s1 := SIN(aX[1]);
+c2 := COS(aX[2]);  s2 := SIN(aX[2]);
+c3 := COS(aX[3]);  s3 := SIN(aX[3]);
+r1c1x := fLSeg/2.0*c1;  r1c1y := fLSeg/2.0*s1;
+r12x  := fLSeg*c1;      r12y  := fLSeg*s1;
+r2c2x := fLSeg/2.0*c2;  r2c2y := fLSeg/2.0*s2;
+r23x  := fLSeg*c2;      r23y  := fLSeg*s2;
+r3c3x := fLmc3*c3;      r3c3y := fLmc3*s3;
+r1c2x := r12x + r2c2x;          r1c2y := r12y + r2c2y;
+r2c3x := r23x + r3c3x;          r2c3y := r23y + r3c3y;
+r1c3x := r12x + r23x + r3c3x;   r1c3y := r12y + r23y + r3c3y;
+fTipX := fLSeg*(c1 + c2 + c3);
+fTipY := fLSeg*(s1 + s2 + s3);
+
+// loads
+fWSeg := -fMSeg*stParam.fG;                                  // weight, y component
+fW3   := -fM3*stParam.fG;
+fM12  := (aX[2] - aX[1])*fKC*stParam.fKJoint1 + (aX[5] - aX[4])*fBC;
+fM23  := (aX[3] - aX[2])*fKC*stParam.fKJoint2 + (aX[6] - aX[5])*fBC;
+fFSx  := fFcyl*fUx;
+fFSy  := fFcyl*fUy;
+w1 := aX[4]*aX[4];  w2 := aX[5]*aX[5];  w3 := aX[6]*aX[6];
+ac1x := -r1c1x*w1;                         ac1y := -r1c1y*w1;
+ac2x := -r12x*w1 - r2c2x*w2;               ac2y := -r12y*w1 - r2c2y*w2;
+ac3x := -r12x*w1 - r23x*w2 - r3c3x*w3;     ac3y := -r12y*w1 - r23y*w2 - r3c3y*w3;
+
+// right-hand side; hd(a, b) = -a.y*b.x + a.x*b.y, and the weights have x = 0
+mr1 := r1c1x*fWSeg + (-fR1y*fFSx + fR1x*fFSy) + r1c2x*fWSeg + r1c3x*fW3
+       - (-r1c1y*ac1x + r1c1x*ac1y)*fMSeg - (-r1c2y*ac2x + r1c2x*ac2y)*fMSeg - (-r1c3y*ac3x + r1c3x*ac3y)*fM3;
+mr2 := -fM12 + r2c2x*fWSeg + r2c3x*fW3
+       - (-r2c2y*ac2x + r2c2x*ac2y)*fMSeg - (-r2c3y*ac3x + r2c3x*ac3y)*fM3;
+mr3 := -fM23 + r3c3x*fW3 - (-r3c3y*ac3x + r3c3x*ac3y)*fM3;
+
+// mass matrix
+m11 := (r1c1x*r1c1x + r1c1y*r1c1y)*fMSeg + (r1c2x*r12x + r1c2y*r12y)*fMSeg + (r1c3x*r12x + r1c3y*r12y)*fM3 + fJSeg;
+m12 := (r1c2x*r2c2x + r1c2y*r2c2y)*fMSeg + (r1c3x*r23x + r1c3y*r23y)*fM3 + fJSeg;
+m13 := (r1c3x*r3c3x + r1c3y*r3c3y)*fM3 + fJ3;
+m21 := (r2c2x*r12x + r2c2y*r12y)*fMSeg + (r2c3x*r12x + r2c3y*r12y)*fM3;
+m22 := (r2c2x*r2c2x + r2c2y*r2c2y)*fMSeg + (r2c3x*r23x + r2c3y*r23y)*fM3 + fJSeg;
+m23 := (r2c3x*r3c3x + r2c3y*r3c3y)*fM3;
+m31 := (r3c3x*r12x + r3c3y*r12y)*fM3;
+m32 := (r3c3x*r23x + r3c3y*r23y)*fM3;
+m33 := (r3c3x*r3c3x + r3c3y*r3c3y)*fM3 + fJ3;
+
+// solve the 3x3 system by Cramer's rule
+fDet := m11*(m22*m33 - m23*m32) - m12*(m21*m33 - m23*m31) + m13*(m21*m32 - m22*m31);
+aDx[1] := aX[4];
+aDx[2] := aX[5];
+aDx[3] := aX[6];
+aDx[4] := (mr1*(m22*m33 - m23*m32) - m12*(mr2*m33 - m23*mr3) + m13*(mr2*m32 - m22*mr3))/fDet;
+aDx[5] := (m11*(mr2*m33 - m23*mr3) - mr1*(m21*m33 - m23*m31) + m13*(m21*mr3 - mr2*m31))/fDet;
+aDx[6] := (m11*(m22*mr3 - mr2*m32) - m12*(m21*mr3 - mr2*m31) + mr1*(m21*m32 - m22*m31))/fDet;
+aDx[7] := 0.0;
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

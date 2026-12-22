@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_TwinControlAddOn" Id="{5b0d6f2e-3a41-4c7e-9d15-7a2f0c1e8a06}" SpecialFunc="None">
+    <Declaration><![CDATA[// The two control terms of the twin. Call once per 1 ms, after the boom estimator.
+//
+// Deflection compensation: the piston reference is raised by the estimated sag
+// (tip height minus the tip height of a rigid boom at the same first-segment
+// angle), low-pass filtered.
+// Damping: the estimated deflection (phi3 - phi1) through a first-order
+// high-pass filter, times a gain. A pump speed correction to be added.
+//
+// The outputs are corrections only. Limits and enables stay in the controller.
+FUNCTION_BLOCK FB_TwinControlAddOn
+VAR_INPUT
+	aPhi   : ARRAY[1..3] OF LREAL;      // estimated segment angles [rad]
+	bReset : BOOL;                      // TRUE: restart the filters from zero
+END_VAR
+VAR_IN_OUT
+	stParam : ST_CraneParam;
+END_VAR
+VAR_OUTPUT
+	fPosCorr   : LREAL;                 // correction of the piston position reference [m]
+	fVelCorr   : LREAL;                 // its rate, for the velocity feedforward [m/s]
+	fDampSpeed : LREAL;                 // pump speed correction for damping [rad/s]
+	fDampGain  : LREAL;                 // gain and high-pass coefficient of that damping term, as they are set (fGDamp, fHpCoef): for
+	fDampPole  : LREAL;                 // FB_TwinFeedforward, which needs what this term gives for a known deflection
+END_VAR
+VAR
+	bInit : BOOL;
+	fLSeg, fLm, fPhiM, fR1x, fR1y, fDx, fDy, fL, fDxDphi : LREAL;
+	fSag, fDxSag, fD, fDxF, fDxPrev, fHd, fDPrev : LREAL;
+	// settings: starting values from simulation studies
+	fTs     : LREAL := 1.0E-3;
+	fTauSag : LREAL := 0.3;             // low-pass on the sag correction [s]
+	fSagScale : LREAL := 2.1;           // factor on the estimated sag in the correction of the reference [-]. 1.0: the sag as the model gives it.
+	                                    // From a one-off calibration against the laser tracker. On the virtual crane the plant is the model: use 1.0.
+	fHpCoef : LREAL := 0.999;           // high-pass coefficient: 1 s at 1 ms
+	fGDamp  : LREAL := 2.0E4;           // damping gain [rad/s per rad]
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[// cylinder kinematics at the estimated first-segment angle
+fLSeg := stParam.fL0/3.0;
+fLm   := SQRT(stParam.fXCylMount*stParam.fXCylMount + stParam.fYCylMount*stParam.fYCylMount);
+fPhiM := ASIN(stParam.fYCylMount/fLm);
+fR1x  := stParam.fXCylMount*COS(aPhi[1] - fPhiM);
+fR1y  := stParam.fXCylMount*SIN(aPhi[1] - fPhiM);
+fDx   := fR1x - stParam.fL6;
+fDy   := fR1y + stParam.fL5;
+fL    := SQRT(fDx*fDx + fDy*fDy);
+fDxDphi := (fDx/fL)*(-fR1y) + (fDy/fL)*fR1x;
+
+fSag   := fLSeg*(SIN(aPhi[1]) + SIN(aPhi[2]) + SIN(aPhi[3])) - stParam.fL0*SIN(aPhi[1]);
+fDxSag := -fSagScale*fSag*fDxDphi/(stParam.fL0*MAX(COS(aPhi[1]), 0.1));   // one division, and never by zero
+fD     := aPhi[3] - aPhi[1];
+
+IF bReset OR NOT bInit THEN
+	fDxF := 0.0;
+	fDxPrev := 0.0;
+	fHd := 0.0;
+	fDPrev := fD;
+	bInit := TRUE;
+END_IF
+
+// tip-space reference correction
+fDxF := fDxF + (fDxSag - fDxF)*fTs/fTauSag;
+fPosCorr := fDxF;
+fVelCorr := (fDxF - fDxPrev)/fTs;
+fDxPrev := fDxF;
+
+// damping from the estimated deflection
+fHd := fHpCoef*(fHd + fD - fDPrev);
+fDPrev := fD;
+fDampSpeed := fGDamp*fHd;
+fDampGain := fGDamp;
+fDampPole := fHpCoef;
+]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

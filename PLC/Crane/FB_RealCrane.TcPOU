@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_RealCrane" Id="{87e08a68-2b39-4b56-bdd0-ffa607f81504}" SpecialFunc="None">
+    <Declaration><![CDATA[// The real crane: sensors from the terminals (scaled in P_Inputs), speed command
+// to the servo drive, load-holding valves.
+// The speed that the drive reports can jump to an impossible value for some
+// 50 ms. Above fRejectAbove, and until the reported speed is back within
+// fAcceptBelow of the command, the command is taken as the pump speed. After
+// nMaxRejectCycles the reported speed is taken again, so that a drive that
+// really does not follow is seen.
+FUNCTION_BLOCK FB_RealCrane IMPLEMENTS I_Crane
+VAR
+	fbDrive     : FB_DriveController;
+	fPiston     : LREAL;
+	bValvesOpen : BOOL;
+	fSpeed      : LREAL;
+	fDeg2Rad    : LREAL := 0.017453292519943295;
+	fRpm2Rad    : LREAL := 0.10471975511965977;
+	// guard on the speed reported by the drive
+	fPumpSpeedMeas : LREAL;             // as reported by the drive [rad/s]
+	fPumpSpeedCmd  : LREAL;             // the command of the last cycle [rad/s]
+	bSpeedRejected : BOOL;              // the reported speed is not passed on: the command stands in for it
+	nSpeedRejects  : UDINT;             // number of such events since the start of the PLC
+	nRejectCycles  : UINT;
+	fRejectAbove   : LREAL := 418.8790204786391;    // 4000 rpm [rad/s]: more than the motor can turn (the command is limited to 2800 rpm)
+	fAcceptBelow   : LREAL := 10.471975511965978;   // 100 rpm [rad/s]
+	nMaxRejectCycles : UINT := 200;     // 0.2 s
+	fMinStroke  : LREAL := 0.0005;      // no retraction command below this piston position [m] (as in the earlier program)
+	fMaxStroke  : LREAL := 0.4965;      // no extension command above this piston position [m] (the upper end stop reads 0.4972 m)
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Method Name="Read" Id="{6227b76b-c1ee-4d88-82b7-8ef2079b17b4}">
+      <Declaration><![CDATA[METHOD Read : ST_CraneMeasurement
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[fPiston := G_Sensors.fPistonPosition;
+Read.fPiston := fPiston;
+Read.fPA := G_Sensors.fP1*1.0E5;
+Read.fPB := G_Sensors.fP9*1.0E5;
+Read.fPA400 := G_Sensors.fPressurePistonSide*1.0E5;
+Read.fPB400 := G_Sensors.fPressureRodSide*1.0E5;
+// motor speed from the drive [deg/s], with the guard
+fPumpSpeedMeas := G_Drive.DriveAxisRef.NcToPlc.ActVelo*fDeg2Rad;
+fPumpSpeedCmd := fSpeed*fRpm2Rad;
+IF NOT bSpeedRejected THEN
+	IF ABS(fPumpSpeedMeas) > fRejectAbove THEN
+		bSpeedRejected := TRUE;
+		nRejectCycles := 0;
+		nSpeedRejects := nSpeedRejects + 1;
+	END_IF
+ELSE
+	nRejectCycles := nRejectCycles + 1;
+	IF (ABS(fPumpSpeedMeas - fPumpSpeedCmd) < fAcceptBelow) OR ((nRejectCycles >= nMaxRejectCycles) AND (ABS(fPumpSpeedMeas) <= fRejectAbove)) THEN
+		bSpeedRejected := FALSE;
+	END_IF
+END_IF
+IF bSpeedRejected THEN
+	Read.fPumpSpeed := fPumpSpeedCmd;
+ELSE
+	Read.fPumpSpeed := fPumpSpeedMeas;
+END_IF
+Read.bValvesOpen := bValvesOpen;
+]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Write" Id="{9254c122-283e-450d-86b3-66a1b46b4483}">
+      <Declaration><![CDATA[METHOD Write
+VAR_INPUT
+	fSpeedRef  : LREAL;     // motor speed command [rpm]
+	bEnable    : BOOL;      // drive power and drive enabled
+	bValveOpen : BOOL;      // load-holding valves open
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[bValvesOpen := bValveOpen;
+G_Outputs.bLhValve := bValveOpen;
+fSpeed := fSpeedRef;
+IF NOT bEnable THEN
+	fSpeed := 0.0;
+END_IF
+IF (fPiston <= fMinStroke) AND (fSpeed < 0.0) THEN
+	fSpeed := 0.0;
+END_IF
+IF (fPiston >= fMaxStroke) AND (fSpeed > 0.0) THEN
+	fSpeed := 0.0;
+END_IF
+// the drive takes its set point in deg/s
+fbDrive(inputAxis := G_Drive.DriveAxisRef, velRef := fSpeed*6.0, benablePower := bEnable, executeDrive := bEnable);
+]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

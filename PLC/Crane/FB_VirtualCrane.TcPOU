@@ -1,0 +1,66 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <POU Name="FB_VirtualCrane" Id="{d5b6b90b-fcdb-47ce-b7a3-e52aa8f1e6d2}" SpecialFunc="None">
+    <Declaration><![CDATA[// The virtual crane: the plant model takes the speed command and gives
+// the measurements. With the load-holding valves closed the simulated crane
+// stands still, as the real one does.
+FUNCTION_BLOCK FB_VirtualCrane IMPLEMENTS I_Crane
+VAR_INPUT
+	bReset : BOOL;                      // set TRUE once: the simulated crane goes back to its start state
+END_VAR
+VAR_OUTPUT
+	fPumpPA : LREAL;                    // pressure at pump port A [Pa]
+	fPumpPB : LREAL;                    // pressure at pump port B [Pa]
+END_VAR
+VAR
+	fbPlant     : FB_PlantModel;
+	bValvesOpen : BOOL;
+	fSpeed      : LREAL;
+	fRpm2Rad    : LREAL := 0.10471975511965977;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <Method Name="Read" Id="{4ff6a7d0-1c98-4859-b0df-57a2eed2047c}">
+      <Declaration><![CDATA[METHOD Read : ST_CraneMeasurement
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[IF bReset OR NOT fbPlant.bInit THEN
+	fbPlant.Reset();
+	bReset := FALSE;
+END_IF
+Read.fPiston := fbPlant.fPiston;
+Read.fPA := fbPlant.fPA;
+Read.fPB := fbPlant.fPB;
+Read.fPA400 := fbPlant.fPA;
+Read.fPB400 := fbPlant.fPB;
+fPumpPA := fbPlant.fPumpPA;
+fPumpPB := fbPlant.fPumpPB;
+Read.fPumpSpeed := fSpeed*fRpm2Rad;
+Read.bValvesOpen := bValvesOpen;
+]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="Write" Id="{efca6553-8041-487f-bcb4-b2c03e4e36b8}">
+      <Declaration><![CDATA[METHOD Write
+VAR_INPUT
+	fSpeedRef  : LREAL;     // motor speed command [rpm]
+	bEnable    : BOOL;      // drive power and drive enabled
+	bValveOpen : BOOL;      // load-holding valves open
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[bValvesOpen := bValveOpen;
+fSpeed := fSpeedRef;
+IF NOT bEnable OR NOT bValveOpen THEN
+	fSpeed := 0.0;
+END_IF
+IF bValveOpen THEN
+	fbPlant.Step(fSpeedRef := fSpeed);
+END_IF
+]]></ST>
+      </Implementation>
+    </Method>
+  </POU>
+</TcPlcObject>

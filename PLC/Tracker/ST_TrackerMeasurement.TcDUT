@@ -1,0 +1,19 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="ST_TrackerMeasurement" Id="{231524bd-8298-4dc9-843b-e15477c3aa2d}">
+    <Declaration><![CDATA[// Output of FB_LaserTracker: position of the reflector ball in the frame of the
+// tracker. Ground truth only, never an input to the twin or the controller.
+TYPE ST_TrackerMeasurement :
+STRUCT
+	fX         : LREAL;     // [m] horizontal, towards horizontal angle 0
+	fY         : LREAL;     // [m] horizontal, towards horizontal angle +90 deg
+	fZ         : LREAL;     // [m] up (towards the zenith)
+	bValid     : BOOL;      // data of this cycle valid, a reflector locked and the samples arriving
+	bNewSample : BOOL;      // the time stamp changed in this cycle
+	fSampleAge : LREAL;     // [s] start of this PLC cycle minus the time stamp; only meaningful if the time stamp is distributed-clock time
+	nTimeStamp : ULINT;     // [ns] time stamp of the tracker, as received
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1">
+  <DUT Name="ST_CraneMeasurement" Id="{727f7ae0-0ac2-4473-9e02-0801988bba76}">
+    <Declaration><![CDATA[// What I_Crane.Read returns: the signals of the crane in SI units.
+// Two pairs of cylinder pressures. Mounting: the 400 bar pair
+// sits close to the cylinder, P1 and P9 on the valve block. The pressure feedback
+// (as in the benchmark) and the twin use the pair at the
+// cylinder (P_GreenCrane); P1 and P9 are recorded.
+TYPE ST_CraneMeasurement :
+STRUCT
+	fPiston     : LREAL;    // piston position [m]
+	fPA         : LREAL;    // piston-side pressure, P1 [Pa]
+	fPB         : LREAL;    // rod-side pressure, P9 [Pa]
+	fPA400      : LREAL;    // piston-side pressure, 400 bar transmitter [Pa]
+	fPB400      : LREAL;    // rod-side pressure, 400 bar transmitter [Pa]
+	fPumpSpeed  : LREAL;    // measured motor / pump speed [rad/s]
+	bValvesOpen : BOOL;     // load-holding valves commanded open
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>
